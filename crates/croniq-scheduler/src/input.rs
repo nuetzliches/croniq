@@ -45,7 +45,8 @@ impl std::fmt::Display for InputError {
 /// Build a runtime [`Schedule`] from a persisted `cron_expression`.
 ///
 /// API-created triggers store interval shorthand (`"5m"`, `"300"`,
-/// `"*/5 * * * *"`); DSL-synthesized and adopted triggers store a canonical DSL
+/// `"*/5 * * * *"`) or a DSL schedule line; DSL-synthesized and adopted
+/// triggers store a canonical DSL
 /// schedule line (`"every day at 02:00"`). The shorthand is tried first, then
 /// the full DSL grammar. Malformed expressions yield `None`.
 ///
@@ -61,6 +62,13 @@ pub fn schedule_from_expr(expr: &str) -> Option<Schedule> {
 
 /// The interval shorthand an API trigger may carry: `"300"`, `"30s"`, `"5m"`,
 /// `"1h"` or `"*/N * * * *"` (every N minutes).
+///
+/// The `*/N` form is the one cron expression accepted, and only with every
+/// other field a wildcard. It used to look at the first field alone, so
+/// `*/5 2 * * *` ("every 5 minutes during 02:xx") read as an unconditional
+/// 5-minute interval (issue #1004). Any other field restricts *when* the
+/// interval runs, which an interval cannot say, so such an expression is not
+/// shorthand and [`check_schedule`] refuses it.
 pub fn parse_interval_seconds(s: &str) -> Option<u64> {
     let s = s.trim();
     if let Ok(n) = s.parse::<u64>() {
@@ -75,15 +83,45 @@ pub fn parse_interval_seconds(s: &str) -> Option<u64> {
     if let Some(n) = s.strip_suffix('h') {
         return n.parse::<u64>().ok().map(|v| v * 3600);
     }
-    if let Some(rest) = s.strip_prefix("*/")
-        && let Some(n) = rest
-            .split_whitespace()
-            .next()
-            .and_then(|n| n.parse::<u64>().ok())
-    {
-        return Some(n * 60);
+    if let Some(rest) = s.strip_prefix("*/") {
+        let mut fields = rest.split_whitespace();
+        let n = fields.next()?.parse::<u64>().ok()?;
+        let others: Vec<&str> = fields.collect();
+        // `*/N` alone, or `*/N * * * *`: nothing else may narrow it.
+        if others.is_empty() || (others.len() == 4 && others.iter().all(|f| *f == "*")) {
+            return Some(n * 60);
+        }
     }
     None
+}
+
+/// What to say about a refused `expr` that looks like a cron expression.
+///
+/// Cron is not a schedule the API accepts (issue #1004): the stored value is
+/// read by [`schedule_from_expr`], which knows interval shorthand and the DSL
+/// grammar only. A plain `0 2 * * *` used to be stored with `200` and never
+/// fired. The CLI already translates cron (`croniq convert`); the refusal
+/// names the translation when the converter has one, so the caller can
+/// resend it, and points at the command otherwise.
+fn cron_hint(expr: &str) -> Option<String> {
+    let looks_like_cron = expr.trim_start().starts_with('@')
+        || (expr.split_whitespace().count() >= 5 && expr.contains('*'));
+    if !looks_like_cron {
+        return None;
+    }
+    match croniq_config::convert::convert(expr) {
+        Ok(converted) if converted.warnings.is_empty() => Some(format!(
+            "; standard cron is not accepted here, its Croniqfile equivalent is \"{}\" (`croniq convert`)",
+            converted.schedule
+        )),
+        Ok(converted) => Some(format!(
+            "; standard cron is not accepted here, the closest Croniqfile equivalent is \"{}\" (run `croniq convert` to see what it leaves out)",
+            converted.schedule
+        )),
+        Err(_) => Some(
+            "; standard cron is not accepted here, translate it with `croniq convert`".to_string(),
+        ),
+    }
 }
 
 /// Refuse a `cron_expression` the loader could not turn into a schedule
@@ -96,7 +134,8 @@ pub fn check_schedule(expr: Option<&str>) -> Result<(), InputError> {
         InputError::new(
             "invalid_schedule",
             format!(
-                "schedule '{expr}' does not parse: use interval shorthand (\"30s\", \"5m\", \"1h\", \"*/5 * * * *\") or a Croniqfile schedule line (\"every day at 02:00\")"
+                "schedule '{expr}' does not parse: use interval shorthand (\"30s\", \"5m\", \"1h\", \"*/5 * * * *\") or a Croniqfile schedule line (\"every day at 02:00\"){}",
+                cron_hint(expr).unwrap_or_default()
             ),
         )
     };
@@ -182,6 +221,48 @@ mod tests {
         for bad in ["jeden Tag", "", "every day at 25:00", "0", "0m"] {
             let err = check_schedule(Some(bad)).unwrap_err();
             assert_eq!(err.code, "invalid_schedule", "{bad}");
+        }
+    }
+
+    /// Issue #1004: plain cron used to be stored and never fire.
+    #[test]
+    fn schedule_refuses_cron_and_names_the_translation() {
+        let err = check_schedule(Some("0 2 * * *")).unwrap_err();
+        assert_eq!(err.code, "invalid_schedule");
+        assert!(
+            err.message.contains("\"every day at 02:00\""),
+            "{}",
+            err.message
+        );
+        assert!(err.message.contains("croniq convert"), "{}", err.message);
+
+        // Six fields: no translation, still the pointer at the command.
+        let err = check_schedule(Some("0 0 2 * * *")).unwrap_err();
+        assert!(err.message.contains("croniq convert"), "{}", err.message);
+
+        // Not cron-shaped: no cron talk.
+        let err = check_schedule(Some("jeden Tag")).unwrap_err();
+        assert!(!err.message.contains("croniq convert"), "{}", err.message);
+    }
+
+    /// Issue #1004: `*/N` followed by anything but wildcards is not an
+    /// interval — the other fields restrict when it runs.
+    #[test]
+    fn step_shorthand_needs_every_other_field_to_be_a_wildcard() {
+        assert_eq!(parse_interval_seconds("*/5 * * * *"), Some(300));
+        assert_eq!(parse_interval_seconds("*/5"), Some(300));
+        for narrowed in [
+            "*/5 2 * * *",
+            "*/5 * * * 1-5",
+            "*/5 * 1 * *",
+            "*/5 * * * * *",
+        ] {
+            assert_eq!(parse_interval_seconds(narrowed), None, "{narrowed}");
+            assert_eq!(
+                check_schedule(Some(narrowed)).unwrap_err().code,
+                "invalid_schedule",
+                "{narrowed}"
+            );
         }
     }
 

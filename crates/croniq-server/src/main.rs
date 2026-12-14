@@ -619,6 +619,19 @@ async fn main() -> Result<()> {
                             .insert(def.job_key.clone(), reason);
                     }
                     api_count += 1;
+                } else if def.cron_expression.is_some() {
+                    // A stored schedule the loader cannot build. The API
+                    // refuses such values on write; this is a row written
+                    // before it did — e.g. `*/5 2 * * *`, which read as a
+                    // plain 5-minute interval until #1004. Name it rather
+                    // than drop the job without a word.
+                    tracing::warn!(
+                        job_key = %def.job_key,
+                        schedule = ?def.cron_expression,
+                        "API-registered job left out of the scheduler: its stored schedule does \
+                         not parse. Re-register it with interval shorthand or a Croniqfile \
+                         schedule line (`croniq convert` translates cron)."
+                    );
                 }
             }
             if api_count > 0 {

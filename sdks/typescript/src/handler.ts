@@ -5,8 +5,10 @@ export type JobHandler = (ctx: ExecutionContext) => void | Promise<void>;
 export interface JobRegistrationOptions {
   /**
    * If set, the runner calls `POST /v1/jobs/register` with this schedule
-   * string at startup. Format follows the Croniqfile interval/cron syntax,
-   * e.g. `"5m"`, `"1h"`, or a 5-field crontab expression.
+   * string at startup: interval shorthand (`"5m"`, `"1h"`) or a Croniqfile
+   * schedule line (`"every day at 02:00"`). Standard cron is not accepted —
+   * the server refuses it with `400 invalid_schedule`; `croniq convert`
+   * translates it.
    */
   schedule?: string;
   /** Server-side timeout to register with the schedule (e.g. `"10m"`). */

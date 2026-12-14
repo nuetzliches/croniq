@@ -229,6 +229,58 @@ fn skip_fire(
     }
 }
 
+/// Give a job that reaches the scheduler through the API its `job_states`
+/// row before it first fires (issue #1005).
+///
+/// The row used to be written by the first fire alone. A restart reads the
+/// pending fire from that row (`loader::restore_trigger_states`), so a job
+/// registered through `POST /v1/jobs/register` whose first fire fell into
+/// the downtime had nothing to restore: the trigger was rebuilt from the new
+/// `now` and the missed fire disappeared without a catch-up or skip line.
+/// `GET /v1/jobs/states`, the overdue metric and `job_missed_fire` could not
+/// see the job either. Mirrors what the restore does for healed states
+/// (#391).
+///
+/// Only when there is no row yet: an existing one is history (fire count,
+/// last fire) that the fire and restore paths own, and the trigger handed in
+/// here may be a fresh build that knows none of it. A paused trigger (config
+/// fault) gets no row — it has no fire to protect, and a `disabled` row would
+/// outlive the fault, since this write does not repeat once a row exists.
+/// Best-effort like the other state writes here: a failure only logs, and
+/// the first fire writes the row anyway.
+fn persist_first_state(store: &DynStore, trigger: &Trigger, now: DateTime<Utc>) {
+    if trigger.state != TriggerState::Armed || trigger.next_fire_at.is_none() {
+        return;
+    }
+    match store.get_job_state(&trigger.job_key) {
+        Ok(Some(_)) => return,
+        Ok(None) => {}
+        Err(e) => {
+            tracing::warn!(
+                job_key = %trigger.job_key,
+                error = %e,
+                "could not read job state before persisting the first one"
+            );
+            return;
+        }
+    }
+    let job_state = JobState {
+        job_key: trigger.job_key.clone(),
+        next_fire_at: trigger.next_fire_at,
+        last_fired_at: trigger.last_fired_at,
+        fire_count: trigger.fire_count,
+        status: JobStatus::Active,
+        updated_at: now,
+    };
+    if let Err(e) = store.upsert_job_state(&job_state) {
+        tracing::warn!(
+            job_key = %trigger.job_key,
+            error = %e,
+            "failed to persist the first job state of an API-added job"
+        );
+    }
+}
+
 /// The result of a single scheduler tick.
 #[derive(Debug, Clone)]
 pub struct TickResult {
@@ -646,6 +698,7 @@ impl SchedulerLoop {
                 } else {
                     tracing::info!(job_key = %key, "scheduler: job added via API");
                 }
+                persist_first_state(&self.store, &trigger, Utc::now());
                 self.jobs.insert(key.clone(), *job);
                 self.triggers.insert(key, trigger);
             }

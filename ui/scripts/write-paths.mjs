@@ -92,7 +92,7 @@ await step("the new job is API-managed, so editing is offered", async () => {
 
 await step("add a schedule", async () => {
   await page.getByRole("button", { name: "Add" }).click();
-  await page.getByPlaceholder("0 3 * * *").fill("every 10 minutes");
+  await page.getByPlaceholder("every day at 03:00").fill("every 10 minutes");
   await Promise.all([
     page.waitForResponse((r) => r.url().includes("/v1/schedules") && r.request().method() === "POST"),
     page.getByRole("button", { name: "Add schedule" }).click(),
@@ -162,7 +162,7 @@ await step("a schedule with no DSL spelling is reported, not faked", async () =>
   await page.getByRole("tab", { name: "Overview" }).click();
   await page.waitForTimeout(600);
   await page.getByRole("button", { name: "Edit this schedule" }).click();
-  await page.getByPlaceholder("0 3 * * *").fill("*/7 * * * *");
+  await page.getByPlaceholder("every day at 03:00").fill("*/7 * * * *");
   await Promise.all([
     page.waitForResponse((r) => r.url().includes("/v1/schedules") && r.request().method() === "PUT"),
     page.getByRole("button", { name: "Save", exact: true }).click(),
@@ -235,7 +235,7 @@ await step("bind a job's schedule to it", async () => {
   ]);
   await page.waitForTimeout(1100);
   await page.getByRole("button", { name: "Add", exact: true }).click();
-  await page.getByPlaceholder("0 3 * * *").fill("*/5 * * * *");
+  await page.getByPlaceholder("every day at 03:00").fill("*/5 * * * *");
   // Addressed by its accessible name, which is also the assertion that it has
   // one — Nuxt UI names a select trigger "Show popup" unless told otherwise.
   await page.getByRole("button", { name: "Calendar this schedule is gated by" }).click();

@@ -59,6 +59,10 @@ pub enum JobError {
         field: String,
         expected: &'static str,
     },
+    /// A value one of the shared write-time checks refused
+    /// (`croniq_scheduler::input`): `invalid_schedule`, `unknown_timezone`.
+    /// Same body as the `ValidationError` the schedule endpoints answer with.
+    Invalid(croniq_scheduler::input::InputError),
 }
 
 impl From<StatusCode> for JobError {
@@ -109,6 +113,14 @@ impl IntoResponse for JobError {
                     "message": format!(
                         "Field '{field}' must be {expected}, or null to clear it."
                     ),
+                })),
+            )
+                .into_response(),
+            Self::Invalid(e) => (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({
+                    "error": e.code,
+                    "message": e.message,
                 })),
             )
                 .into_response(),
@@ -834,7 +846,9 @@ pub async fn handle_deactivate(
 #[derive(Deserialize)]
 pub struct RegisterJobRequest {
     pub job_key: String,
-    /// Schedule expression (interval shorthand: "5m", "1h", "300", or "*/5 * * * *")
+    /// Interval shorthand ("30s", "5m", "1h", "300") or a Croniqfile schedule
+    /// line ("every day at 02:00"). Standard cron is refused with
+    /// `invalid_schedule` (issue #1004); `croniq convert` translates it.
     pub schedule: String,
     pub timezone: Option<String>,
     pub timeout: Option<String>,
@@ -900,15 +914,28 @@ pub async fn handle_register(
     // #426). The loader would fail the resulting trigger closed anyway, but a
     // registration that can never fire should not report success — a runner
     // that registers `Europe/Berln` at boot must find out at boot.
-    if let Some(tz) = req.timezone.as_deref().filter(|t| !t.is_empty())
-        && let Err(e) = croniq_config::timezone::parse(tz)
-    {
+    if let Err(e) = croniq_scheduler::input::check_timezone(req.timezone.as_deref()) {
         tracing::warn!(
             job_key = %req.job_key,
             reason = %e,
             "job registration rejected: invalid timezone"
         );
-        return Err(StatusCode::BAD_REQUEST.into());
+        return Err(JobError::Invalid(e));
+    }
+
+    // The same for a schedule the loader cannot build (issue #1004). Register
+    // stored it with a `2xx` and `registered_no_schedule` in the body, which a
+    // client checking the status code alone read as "scheduled": a plain cron
+    // line (`0 2 * * *`) left a nightly job silently unscheduled. Checked
+    // before DSL precedence, like the timezone: a malformed request is one
+    // whoever owns the key.
+    if let Err(e) = croniq_scheduler::input::check_schedule(Some(&req.schedule)) {
+        tracing::warn!(
+            job_key = %req.job_key,
+            reason = %e,
+            "job registration rejected: invalid schedule"
+        );
+        return Err(JobError::Invalid(e));
     }
 
     // `POST /v1/jobs` and `PUT /v1/jobs/{key}` have refused a malformed
@@ -1055,6 +1082,10 @@ pub async fn handle_register(
                     "registered"
                 }
             } else {
+                // Unreachable since `check_schedule` above runs the same
+                // parser the loader does (issue #1004). Kept as a status
+                // rather than a panic so a future divergence between the two
+                // stays visible to the caller instead of crashing the request.
                 "registered_no_schedule"
             }
         }
@@ -2611,6 +2642,158 @@ mod tests {
             sched_rx.try_recv(),
             Ok(crate::scheduler::SchedulerCommand::AddJob { .. })
         ));
+    }
+
+    /// Issue #1004: a schedule the loader cannot build — here plain cron — was
+    /// stored with `201` and `registered_no_schedule`, and never fired.
+    #[tokio::test]
+    async fn register_with_unparseable_schedule_returns_400() {
+        let store = make_store();
+        let (state, mut sched_rx) = make_state_keep_rx(vec![], Arc::clone(&store), false);
+        for schedule in ["0 2 * * *", "*/5 2 * * *", "jeden Tag"] {
+            let (status, body) = post_json(
+                server_router(Arc::clone(&state)),
+                "/v1/jobs/register",
+                serde_json::json!({ "job_key": "sdk:cron", "schedule": schedule }),
+            )
+            .await;
+            assert_eq!(status, 400, "{schedule}");
+            assert_eq!(body["error"], "invalid_schedule", "{schedule}");
+        }
+        let (_, body) = post_json(
+            server_router(Arc::clone(&state)),
+            "/v1/jobs/register",
+            serde_json::json!({ "job_key": "sdk:cron", "schedule": "0 2 * * *" }),
+        )
+        .await;
+        let message = body["message"].as_str().unwrap();
+        assert!(message.contains("every day at 02:00"), "{message}");
+        assert!(message.contains("croniq convert"), "{message}");
+
+        assert!(store.get_job_definition("sdk:cron").unwrap().is_none());
+        assert!(store.list_triggers(Some("sdk:cron")).unwrap().is_empty());
+        assert!(
+            sched_rx.try_recv().is_err(),
+            "nothing reaches the scheduler"
+        );
+    }
+
+    /// The timezone refusal carries a body now, like the schedule one.
+    #[tokio::test]
+    async fn register_with_unknown_timezone_names_the_error() {
+        let store = make_store();
+        let (state, _rx) = make_state_keep_rx(vec![], Arc::clone(&store), false);
+        let (status, body) = post_json(
+            server_router(state),
+            "/v1/jobs/register",
+            serde_json::json!({ "job_key": "sdk:tz", "schedule": "5m", "timezone": "Europe/Berln" }),
+        )
+        .await;
+        assert_eq!(status, 400);
+        assert_eq!(body["error"], "unknown_timezone");
+        assert!(store.get_job_definition("sdk:tz").unwrap().is_none());
+    }
+
+    /// Issue #1005: a registered job had no `job_states` row until it first
+    /// fired, so a first fire that fell into downtime was not restored and
+    /// not caught up. The row exists from the moment the scheduler takes the
+    /// job, and a restart past the first fire finds that fire due.
+    #[tokio::test]
+    async fn registered_job_has_a_state_row_and_its_first_fire_survives_a_restart() {
+        let store = make_store();
+        let (state, mut sched_rx) = make_state_keep_rx(vec![], Arc::clone(&store), false);
+        let (status, body) = post_json(
+            server_router(state),
+            "/v1/jobs/register",
+            serde_json::json!({
+                "job_key": "probe:catchup",
+                "schedule": "every day at 08:26",
+                "timezone": "Europe/Berlin",
+            }),
+        )
+        .await;
+        assert_eq!(status, 201);
+        assert_eq!(body["status"], "registered");
+
+        // What the scheduler loop does with the command.
+        let mut scheduler = crate::scheduler::SchedulerLoop::new(
+            HashMap::new(),
+            vec![],
+            Arc::clone(&store),
+            AppState::new(),
+        );
+        scheduler.apply_command(sched_rx.try_recv().expect("AddJob pushed"));
+        let first_fire = scheduler.triggers["probe:catchup"]
+            .next_fire_at
+            .expect("armed");
+
+        let row = store
+            .get_job_state("probe:catchup")
+            .unwrap()
+            .expect("a job_states row before the first fire");
+        assert_eq!(row.next_fire_at, Some(first_fire));
+        assert_eq!(row.status, JobStatus::Active);
+        assert_eq!(row.fire_count, 0);
+
+        // Restart one minute past the first fire, as `main` rebuilds API
+        // jobs: from the definition, then the persisted state.
+        let after = first_fire + chrono::Duration::minutes(1);
+        let def = store
+            .list_triggers(Some("probe:catchup"))
+            .unwrap()
+            .remove(0);
+        let resolved = crate::loader::resolve_calendars(&[], &[], false);
+        let built = trigger_from_definition(&def, &resolved, after).unwrap();
+        let mut triggers = HashMap::new();
+        triggers.insert("probe:catchup".to_string(), built.trigger);
+        crate::loader::restore_trigger_states(&mut triggers, &*store, after);
+
+        let trigger = triggers.get_mut("probe:catchup").unwrap();
+        assert_eq!(
+            trigger.next_fire_at,
+            Some(first_fire),
+            "the missed first fire is restored, not recomputed from the restart"
+        );
+        assert_eq!(trigger.evaluate(after), Some(first_fire), "and it is due");
+    }
+
+    /// The first-state write never replaces a row the fire path owns: a
+    /// re-registration (every runner boot) keeps the history.
+    #[tokio::test]
+    async fn re_registering_keeps_an_existing_state_row() {
+        let store = make_store();
+        let last = Utc::now() - chrono::Duration::hours(1);
+        let pending = Utc::now() + chrono::Duration::minutes(3);
+        store
+            .upsert_job_state(&croniq_store::models::JobState {
+                job_key: "sdk:hist".into(),
+                next_fire_at: Some(pending),
+                last_fired_at: Some(last),
+                fire_count: 7,
+                status: JobStatus::Active,
+                updated_at: last,
+            })
+            .unwrap();
+        let (state, mut sched_rx) = make_state_keep_rx(vec![], Arc::clone(&store), false);
+        let (status, _) = post_json(
+            server_router(state),
+            "/v1/jobs/register",
+            serde_json::json!({ "job_key": "sdk:hist", "schedule": "1h" }),
+        )
+        .await;
+        assert_eq!(status, 201);
+        let mut scheduler = crate::scheduler::SchedulerLoop::new(
+            HashMap::new(),
+            vec![],
+            Arc::clone(&store),
+            AppState::new(),
+        );
+        scheduler.apply_command(sched_rx.try_recv().expect("AddJob pushed"));
+
+        let row = store.get_job_state("sdk:hist").unwrap().unwrap();
+        assert_eq!(row.fire_count, 7);
+        assert_eq!(row.last_fired_at, Some(last));
+        assert_eq!(row.next_fire_at, Some(pending));
     }
 
     /// `handle_create` and `handle_update` refuse a malformed `timeout` since
