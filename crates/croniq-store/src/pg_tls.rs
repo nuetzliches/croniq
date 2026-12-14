@@ -233,6 +233,12 @@ pub fn make_connector() -> Result<tokio_postgres_rustls::MakeRustlsConnect, Stor
         ));
     }
 
+    // rustls 0.23.48 deprecates the ring provider because ring has no
+    // post-quantum key exchange. The only provider that has one is aws-lc-rs,
+    // which brings a C/CMake toolchain into the tree (see the `postgres`
+    // feature in Cargo.toml). Classical key exchange to the database is still
+    // fine; revisit when ring or a pure-Rust provider ships ML-KEM.
+    #[allow(deprecated)]
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let config = rustls::ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
