@@ -90,11 +90,6 @@ jobs:
         with:
           global-json-file: sdks/dotnet/global.json
 
-      - name: Setup .NET 8 runtime (for net8.0 test target)
-        uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
-        with:
-          dotnet-version: '8.0.x'
-
       - name: Cache NuGet packages
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -108,7 +103,7 @@ jobs:
       - name: Build (Release)
         run: dotnet build Croniq.Runner.Sdk.slnx --configuration Release --no-restore
 
-      - name: Test (both TFMs)
+      - name: Test
         run: |
           dotnet test Croniq.Runner.Sdk.slnx --configuration Release --no-build \
             --logger "console;verbosity=normal"

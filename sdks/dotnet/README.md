@@ -13,7 +13,7 @@ dotnet add package Croniq.Runner.Sdk
 dotnet add package Croniq.Runner.Sdk.OpenTelemetry
 ```
 
-Target frameworks: `net8.0`, `net10.0`.
+Target framework: `net10.0`. (`net8.0` was dropped in 0.11.0: .NET 8 reached end of support on 2026-11-10.)
 
 ## Quick start (Worker Service / .NET 10 top-level statements)
 
@@ -228,7 +228,7 @@ Publishing is automated by [`.github/workflows/dotnet-sdk-release.yml`](../../.g
 
 MinVer (configured in `Directory.Build.props` with prefix `dotnet-sdk-v`) derives the package version from the tag, so both `Croniq.Runner.Sdk` and `Croniq.Runner.Sdk.OpenTelemetry` pack with the right number automatically. Pre-release suffixes pass through unchanged (e.g. `dotnet-sdk-v0.2.0-preview.1`).
 
-The workflow restores, builds, runs unit tests on `net8.0`+`net10.0`, re-runs the full conformance suite, then `dotnet nuget push` both `.nupkg` + `.snupkg` symbol packages to nuget.org.
+The workflow restores, builds, runs unit tests on `net10.0`, re-runs the full conformance suite, then `dotnet nuget push` both `.nupkg` + `.snupkg` symbol packages to nuget.org.
 
 Prerequisite: a repo admin must set the `NUGET_API_KEY` secret once (generate at <https://www.nuget.org/account/apikeys>, scoped to the `Croniq.*` package glob with "Push new packages and package versions").
 

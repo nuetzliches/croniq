@@ -7,7 +7,7 @@
   </PropertyGroup>
 
   <PropertyGroup Label="Compiler">
-    <TargetFrameworks>net10.0;net8.0</TargetFrameworks>
+    <TargetFrameworks>net10.0</TargetFrameworks>
     <LangVersion>latest</LangVersion>
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
@@ -41,7 +41,7 @@
     <!--
       No `Microsoft.SourceLink.GitHub` reference. SourceLink is part of the
       .NET SDK from 8.0.100 onward, and this tree builds on 10.0.100
-      (global.json) targeting net10.0;net8.0 — so the package added nothing the
+      (global.json) targeting net10.0 — so the package added nothing the
       SDK was not already doing. What it did add was `Microsoft.Build.Tasks.Git`
       8.0.0 transitively, which carries GHSA-23fw-v26w-5fgq and has no fixed
       version on that line: the package was archived when the SDK absorbed it.
