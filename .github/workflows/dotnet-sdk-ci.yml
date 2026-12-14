@@ -108,10 +108,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # OS-only matrix — `dotnet build` resolves both TFMs
-        # (net8.0;net10.0) in a single invocation via the 10 SDK's
-        # targeting packs. A separate framework axis would just re-run
-        # the same restore.
+        # OS-only matrix: the SDK targets net10.0 alone.
         os: [ubuntu-latest, windows-latest, macos-latest]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -121,10 +118,6 @@ jobs:
         uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
         with:
           global-json-file: sdks/dotnet/global.json
-      - name: Setup .NET 8 runtime (for net8.0 test target)
-        uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
-        with:
-          dotnet-version: '8.0.x'
       - name: Cache NuGet packages
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -139,7 +132,7 @@ jobs:
         run: dotnet format Croniq.Runner.Sdk.slnx --verify-no-changes --severity warn
       - name: Build
         run: dotnet build Croniq.Runner.Sdk.slnx --configuration Release --no-restore
-      - name: Test (both TFMs)
+      - name: Test
         # Force bash on windows-latest — the default PowerShell parses
         # bash-style `\` line continuations as parse errors. Git Bash
         # ships preinstalled on the windows runner image, no extra
@@ -192,9 +185,7 @@ jobs:
       - name: Build
         run: dotnet build tests/Croniq.Runner.Sdk.Conformance.Tests/Croniq.Runner.Sdk.Conformance.Tests.csproj --configuration Release --no-restore
       - name: Run conformance suite
-        # net10.0 only — the wire behaviour we're testing is identical
-        # across TFMs and the test harness setup (WireMock.Net) doesn't
-        # benefit from re-running on net8.0.
+        # net10.0 is the only target framework.
         run: |
           dotnet test tests/Croniq.Runner.Sdk.Conformance.Tests/Croniq.Runner.Sdk.Conformance.Tests.csproj \
             --configuration Release --no-build --framework net10.0 \

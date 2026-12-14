@@ -6,13 +6,22 @@ The .NET SDK uses its own version track separate from the Croniq server. SDK ver
 
 ## [Unreleased]
 
+### Removed
+
+- **`net8.0` is no longer a target framework; the packages target `net10.0`
+  only.** .NET 8 reached end of support on 2026-11-10, so it no longer gets
+  security fixes. An app still on net8.0 can stay on SDK 0.10.x, which keeps
+  working against current servers; moving the app to .NET 10 (LTS, supported
+  until November 2028) brings it back onto the current SDK line.
+
 ### Security
 
 - **Microsoft.Extensions dependencies move to 10.0.16**, which pulls in the
   fixed `System.Text.Json` for the .NET DoS advisories GHSA-jhxf-6qff-p2jg and
   GHSA-mr7c-36pq-2g89. The packages stay on the 10.0 line on purpose:
   Microsoft.Extensions 11 (and OpenTelemetry 1.21, which requires it) would
-  raise the floor for every consumer on net8.0/net10.0.
+  push every consumer on net10.0 onto the 11 packages; when that changes is
+  tracked in #1035.
 
 ## [0.10.0] - 2026-10-26
 
