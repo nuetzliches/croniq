@@ -12,8 +12,11 @@ import java.lang.annotation.Target;
  * server as {@code status=failure} acks.
  *
  * <p>If {@link #schedule()} is set, the runner self-registers the job at
- * startup via {@code POST /v1/jobs/register}. Schedule format follows the
- * Croniqfile DSL ({@code "5m"}, {@code "*&#47;15 * * * *"}, …).
+ * startup via {@code POST /v1/jobs/register}. The schedule is interval
+ * shorthand ({@code "5m"}, {@code "1h"}) or a Croniqfile schedule line
+ * ({@code "every day at 02:00"}). Standard cron is not accepted: the server
+ * refuses it with {@code 400 invalid_schedule}; {@code croniq convert}
+ * translates it.
  *
  * <p>Example:
  *

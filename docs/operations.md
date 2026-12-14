@@ -1458,7 +1458,11 @@ the raw UTC `ts`.
 
 A restart resumes every job where the last process left it: the pending fire
 is read back from `job_states`, for Croniqfile jobs and for jobs registered
-through the API or an SDK alike (the latter only since #850). What happens to
+through the API or an SDK alike (the latter only since #850). A job gets its
+row when the scheduler takes it — at registration, at boot or on the reload
+that adds it — not at its first fire, so a first fire that falls into the
+downtime is covered too (#1005).
+What happens to
 fires that fell due while the server was down is `catch_up`'s call, and only
 when it is written out — in the job or in `defaults { }` (issue #851):
 

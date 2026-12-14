@@ -395,8 +395,10 @@ public final class CroniqRunner implements AutoCloseable {
          * Register a handler with a server-side schedule. The runner calls
          * {@code POST /v1/jobs/register} at startup for every job registered
          * this way — the server then drives execution via the regular poll
-         * loop. Schedule format follows the Croniqfile DSL ({@code "5m"},
-         * {@code "*\/15 * * * *"}, etc.).
+         * loop. The schedule is interval shorthand ({@code "5m"}, {@code "1h"})
+         * or a Croniqfile schedule line ({@code "every day at 02:00"}).
+         * Standard cron is not accepted: the server refuses it with
+         * {@code 400 invalid_schedule}; {@code croniq convert} translates it.
          */
         public Builder addJob(String jobKey, String schedule, CroniqJobHandler handler) {
             registryBuilder.add(jobKey, schedule, handler);

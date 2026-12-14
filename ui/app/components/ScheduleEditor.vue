@@ -194,12 +194,12 @@ const pending = computed(
           <div class="flex flex-col gap-3">
             <UFormField
               label="Rule"
-              description="Cron, or one of the DSL shorthands."
+              description="Interval (5m, 1h) or a Croniqfile schedule line. Cron: translate it with croniq convert."
             >
               <UInput
                 v-model="form.cron_expression"
                 class="w-full font-mono"
-                placeholder="0 3 * * *"
+                placeholder="every day at 03:00"
               />
             </UFormField>
             <div class="grid grid-cols-2 gap-3">
@@ -320,12 +320,12 @@ const pending = computed(
         <div class="flex flex-col gap-3">
           <UFormField
             label="Rule"
-            description="Cron, or one of the DSL shorthands."
+            description="Interval (5m, 1h) or a Croniqfile schedule line. Cron: translate it with croniq convert."
           >
             <UInput
               v-model="form.cron_expression"
               class="w-full font-mono"
-              placeholder="0 3 * * *"
+              placeholder="every day at 03:00"
               autofocus
             />
           </UFormField>

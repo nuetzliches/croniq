@@ -34,6 +34,44 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **`POST /v1/jobs/register` refuses a schedule it cannot run** (#1004). An
+  unparseable `schedule` — a plain cron line such as `0 2 * * *` among them —
+  was stored with `201`/`200` and `"status": "registered_no_schedule"`, so a
+  client checking the status code alone believed the job was scheduled while
+  it never fired. It is now `400 invalid_schedule` with the message the
+  schedule endpoints already used; for a cron expression the message names the
+  Croniqfile equivalent `croniq convert` produces (`every day at 02:00`).
+  Nothing is stored. Standard cron stays unsupported on purpose: the
+  converter is lossy for some expressions (month field, `dom` together with
+  `dow`), and the stored value is what the scheduler runs. A refused timezone
+  answers with an `unknown_timezone` body now instead of an empty `400`.
+  `registered_no_schedule` is no longer produced.
+- **`*/N` followed by anything but wildcards is no longer an interval**
+  (#1004). The shorthand parser read only the first field, so `*/5 2 * * *`
+  ("every 5 minutes during 02:xx") ran every 5 minutes around the clock. It is
+  refused now, on register and on `POST`/`PUT /v1/schedules` and the MCP tools
+  alike. **Upgrade note:** a trigger stored with such an expression before
+  this release no longer loads; the boot log names it (`API-registered job
+  left out of the scheduler: its stored schedule does not parse`) — register
+  it again with interval shorthand or a Croniqfile schedule line.
+- **A job's first fire survives a restart** (#1005). The `job_states` row a
+  restart restores the pending fire from was written by the first fire alone,
+  so a job whose first fire fell into server downtime was rebuilt from the new
+  `now` and the fire vanished without a catch-up or skip line;
+  `GET /v1/jobs/states`, `croniq_job_overdue` and `job_missed_fire` did not
+  see the job either. This hit API-registered jobs and newly added Croniqfile
+  jobs alike. The scheduler now writes the row with the computed
+  `next_fire_at` when it takes a job and none exists yet: on `AddJob` (register
+  and the other API routes), at boot for every trigger after the restore, and
+  on a reload for the jobs it adds. An existing row is left to the fire and
+  restore paths, and a paused trigger gets none.
+- **The schedule wording in the OpenAPI spec, the SDK docs and the
+  dashboard** no longer invites cron: the `schedule` field of
+  `POST /v1/jobs/register` read `Interval: 5m, 1h, 300, or */5 * * * *`, the
+  TypeScript SDK promised "a 5-field crontab expression", and the dashboard's
+  schedule editor said "Cron, or one of the DSL shorthands" over a
+  `0 3 * * *` placeholder — a value the server refuses. They describe interval
+  shorthand or a Croniqfile schedule line and point at `croniq convert`.
 - **The 0.51.0 upgrade notes name the one-time `run_on_register` fire.** A
   job with `retry none` and `run_on_register` runs once when a 0.50 server is
   upgraded, because compiling `retry none` to one attempt moved the job's
