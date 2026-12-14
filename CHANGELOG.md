@@ -8,6 +8,12 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Security
 
+- **cross-spawn 7.1.2 in `ui/` and the TypeScript SDK** (GHSA-ghv9-86vm-4v8m,
+  GHSA-m6qr-m48x-3xhh, GHSA-w3gc-668g-rf8f: command and argument injection on
+  Windows, critical). The required UI check failed `npm audit` on every PR.
+- **lettre 0.11.26** for alert and invite mail (RUSTSEC-2026-0665 to -0669,
+  among them SMTP command and header injection through CR/LF). The yanked
+  serde 1.0.229 and pin-project-lite 0.2.17 move on as well.
 - **minimatch 11 in the lint tooling of `ui/` and the TypeScript SDK**
   (GHSA-g3hv-75wg-m249, pattern amplification DoS, medium). eslint,
   `@eslint/config-array` and `@typescript-eslint/typescript-estree` still

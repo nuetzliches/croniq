@@ -56,6 +56,26 @@ IdP's ID token against the IdP's public key — public inputs only, so there
 is no secret for a timing side channel to leak. Revisit when jsonwebtoken
 moves to elliptic-curve 0.14.
 """ },
+    { id = "RUSTSEC-2026-0543", reason = """
+`chrono` is unmaintained (informational, no vulnerability, no patched
+version). It is a direct dependency of nine workspace crates and runs
+through ~95 source files, the DSL's schedule maths and the SDK's public
+types, so moving to jiff or time is its own piece of work, tracked in
+#1028. Revisit there.
+""" },
+    { id = "RUSTSEC-2026-0555", reason = """
+`chrono-tz` is unmaintained (informational, no vulnerability). It goes
+with chrono (RUSTSEC-2026-0543) and is replaced in the same migration;
+timezone resolution itself is pinned by an ADR (docs/adr/).
+""" },
+    { id = "RUSTSEC-2026-0620", reason = """
+Wrong scalar-multiplication results in the AVX-512 backend of
+`curve25519-dalek`. We have 4.1.3 via jsonwebtoken -> ed25519-dalek 2.2
+(EdDSA JWT verification). On the 4.x line that backend exists only with
+`--cfg curve25519_dalek_backend="unstable_avx512"` on nightly, which no
+croniq build sets; the fixed 5.1 line needs ed25519-dalek 3, which
+jsonwebtoken does not use yet. Revisit when it does.
+""" },
 ]
 
 [licenses]

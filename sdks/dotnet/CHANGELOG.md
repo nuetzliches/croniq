@@ -4,6 +4,16 @@ All notable changes to the .NET Runner SDK packages are documented in this file.
 
 The .NET SDK uses its own version track separate from the Croniq server. SDK versions are tagged as `dotnet-sdk-v*` (e.g. `dotnet-sdk-v0.1.0`).
 
+## [Unreleased]
+
+### Security
+
+- **Microsoft.Extensions dependencies move to 10.0.16**, which pulls in the
+  fixed `System.Text.Json` for the .NET DoS advisories GHSA-jhxf-6qff-p2jg and
+  GHSA-mr7c-36pq-2g89. The packages stay on the 10.0 line on purpose:
+  Microsoft.Extensions 11 (and OpenTelemetry 1.21, which requires it) would
+  raise the floor for every consumer on net8.0/net10.0.
+
 ## [0.10.0] - 2026-10-26
 
 ### Changed

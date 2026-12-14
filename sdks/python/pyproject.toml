@@ -85,6 +85,8 @@ ignore_missing_imports = true
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 asyncio_mode = "auto"
+# pytest-asyncio 1.5 warns (an error here, see filterwarnings) while this is unset.
+asyncio_default_fixture_loop_scope = "function"
 filterwarnings = [
     "error",
     # opentelemetry-api on Python 3.11 calls importlib.metadata.entry_points().values()
