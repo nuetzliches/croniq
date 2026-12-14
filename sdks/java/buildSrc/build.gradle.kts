@@ -13,7 +13,7 @@ repositories {
 // itself (Gradle limitation), so bumps need to happen in both places.
 // CI's dependency-versions job will fail loudly when they drift.
 dependencies {
-    implementation("org.jetbrains.kotlin:kotlin-gradle-plugin:2.4.21")
+    implementation("org.jetbrains.kotlin:kotlin-gradle-plugin:2.5.0")
     implementation("com.diffplug.spotless:spotless-plugin-gradle:8.12.0")
     // Sonatype Central Portal upload + GPG signing. See
     // gradle/libs.versions.toml for the rationale on choosing this over
