@@ -54,14 +54,17 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   this release no longer loads; the boot log names it (`API-registered job
   left out of the scheduler: its stored schedule does not parse`) — register
   it again with interval shorthand or a Croniqfile schedule line.
-- **An API-registered job's first fire survives a restart** (#1005). The
-  `job_states` row a restart restores the pending fire from was written by the
-  first fire alone, so a job whose first fire fell into server downtime was
-  rebuilt from the new `now` and the fire vanished without a catch-up or skip
-  line; `GET /v1/jobs/states`, `croniq_job_overdue` and `job_missed_fire` did
-  not see the job either. The scheduler now writes the row with the computed
-  `next_fire_at` when it takes a job through the API and none exists yet; an
-  existing row is left to the fire and restore paths.
+- **A job's first fire survives a restart** (#1005). The `job_states` row a
+  restart restores the pending fire from was written by the first fire alone,
+  so a job whose first fire fell into server downtime was rebuilt from the new
+  `now` and the fire vanished without a catch-up or skip line;
+  `GET /v1/jobs/states`, `croniq_job_overdue` and `job_missed_fire` did not
+  see the job either. This hit API-registered jobs and newly added Croniqfile
+  jobs alike. The scheduler now writes the row with the computed
+  `next_fire_at` when it takes a job and none exists yet: on `AddJob` (register
+  and the other API routes), at boot for every trigger after the restore, and
+  on a reload for the jobs it adds. An existing row is left to the fire and
+  restore paths, and a paused trigger gets none.
 - **The schedule wording in the OpenAPI spec, the SDK docs and the
   dashboard** no longer invites cron: the `schedule` field of
   `POST /v1/jobs/register` read `Interval: 5m, 1h, 300, or */5 * * * *`, the

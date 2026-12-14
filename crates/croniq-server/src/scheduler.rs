@@ -229,17 +229,21 @@ fn skip_fire(
     }
 }
 
-/// Give a job that reaches the scheduler through the API its `job_states`
-/// row before it first fires (issue #1005).
+/// Give a job its `job_states` row the moment the scheduler takes it, not at
+/// its first fire (issue #1005).
 ///
 /// The row used to be written by the first fire alone. A restart reads the
 /// pending fire from that row (`loader::restore_trigger_states`), so a job
-/// registered through `POST /v1/jobs/register` whose first fire fell into
-/// the downtime had nothing to restore: the trigger was rebuilt from the new
-/// `now` and the missed fire disappeared without a catch-up or skip line.
-/// `GET /v1/jobs/states`, the overdue metric and `job_missed_fire` could not
-/// see the job either. Mirrors what the restore does for healed states
-/// (#391).
+/// whose first fire fell into the downtime had nothing to restore: the
+/// trigger was rebuilt from the new `now` and the missed fire disappeared
+/// without a catch-up or skip line. `GET /v1/jobs/states`, the overdue metric
+/// and `job_missed_fire` could not see the job either. Mirrors what the
+/// restore does for healed states (#391).
+///
+/// Three ways in, one rule: `AddJob` (register and the other API routes),
+/// [`SchedulerLoop::new`] at boot — every trigger, after the restore ran, so
+/// a Croniqfile job added while the server was stopped is covered too — and
+/// [`SchedulerLoop::reload`] for the keys a reload adds.
 ///
 /// Only when there is no row yet: an existing one is history (fire count,
 /// last fire) that the fire and restore paths own, and the trigger handed in
@@ -276,7 +280,7 @@ fn persist_first_state(store: &DynStore, trigger: &Trigger, now: DateTime<Utc>) 
         tracing::warn!(
             job_key = %trigger.job_key,
             error = %e,
-            "failed to persist the first job state of an API-added job"
+            "failed to persist the first job state of a newly scheduled job"
         );
     }
 }
@@ -351,7 +355,15 @@ impl SchedulerLoop {
         // Boot is an adoption event like any other config load (issue #555).
         // Arming here rather than at the call site is what keeps the next
         // construction path from silently skipping it.
-        loop_.arm_register_fires(Utc::now());
+        let now = Utc::now();
+        loop_.arm_register_fires(now);
+        // The same reasoning for the first `job_states` row (issue #1005):
+        // a job that has never fired — a Croniqfile job just added, or one
+        // registered before the row was written at registration — gets it
+        // here, from the trigger the restore left behind.
+        for trigger in loop_.triggers.values() {
+            persist_first_state(&loop_.store, trigger, now);
+        }
         loop_
     }
 
@@ -392,10 +404,17 @@ impl SchedulerLoop {
             merged.insert(key, new_trigger);
         }
 
-        let added = merged
-            .keys()
-            .filter(|k| !self.triggers.contains_key(*k))
-            .count();
+        // A job the reload adds gets its `job_states` row now, not at its
+        // first fire (issue #1005). Only the added keys: the others were
+        // covered when they arrived, and a reload of a large file should not
+        // read every row again.
+        let mut added = 0;
+        for (key, trigger) in &merged {
+            if !self.triggers.contains_key(key) {
+                added += 1;
+                persist_first_state(&self.store, trigger, now);
+            }
+        }
         let removed = self
             .triggers
             .keys()
@@ -2519,6 +2538,105 @@ mod tests {
         assert_eq!(
             total_fired, 25,
             "queued job must keep firing once work is drained — quota must not leak"
+        );
+    }
+
+    /// Issue #1005 for the Croniqfile: a job added while the server was down
+    /// had no `job_states` row until its first fire, so a first fire that fell
+    /// into the next downtime was recomputed away on restart. Boot writes the
+    /// row, and the restart after that finds the missed fire due.
+    #[test]
+    fn boot_persists_the_first_state_of_a_croniqfile_job() {
+        let store = make_store();
+        let cfg = crate::loader::load_str("job etl:nightly { every day at 02:00 }").unwrap();
+        let scheduler = SchedulerLoop::new(
+            cfg.triggers,
+            cfg.runtime.jobs,
+            Arc::clone(&store),
+            make_runner(),
+        );
+        let first_fire = scheduler.triggers["etl:nightly"].next_fire_at.unwrap();
+
+        let row = store
+            .get_job_state("etl:nightly")
+            .unwrap()
+            .expect("a job_states row before the first fire");
+        assert_eq!(row.next_fire_at, Some(first_fire));
+        assert_eq!(row.status, JobStatus::Active);
+        assert_eq!(row.fire_count, 0);
+
+        // Restart one minute past the first fire.
+        let after = first_fire + ChronoDuration::minutes(1);
+        let mut triggers = crate::loader::load_str("job etl:nightly { every day at 02:00 }")
+            .unwrap()
+            .triggers;
+        crate::loader::restore_trigger_states(&mut triggers, &*store, after);
+        let trigger = triggers.get_mut("etl:nightly").unwrap();
+        assert_eq!(
+            trigger.next_fire_at,
+            Some(first_fire),
+            "restored, not recomputed"
+        );
+        assert_eq!(trigger.evaluate(after), Some(first_fire), "and due");
+    }
+
+    /// A job a reload adds gets its row too; one that already has a row keeps
+    /// it, and a paused trigger gets none.
+    #[test]
+    fn reload_persists_the_first_state_of_added_jobs_only_where_none_exists() {
+        let store = make_store();
+        let last = Utc::now() - ChronoDuration::hours(2);
+        let pending = Utc::now() + ChronoDuration::minutes(3);
+        store
+            .upsert_job_state(&JobState {
+                job_key: "etl:history".into(),
+                next_fire_at: Some(pending),
+                last_fired_at: Some(last),
+                fire_count: 5,
+                status: JobStatus::Active,
+                updated_at: last,
+            })
+            .unwrap();
+        let mut scheduler =
+            SchedulerLoop::new(HashMap::new(), vec![], Arc::clone(&store), make_runner());
+
+        let mut paused = make_trigger_future("etl:paused");
+        paused.pause();
+        let fresh = make_trigger_future("etl:fresh");
+        let fresh_next = fresh.next_fire_at;
+        let triggers: HashMap<String, Trigger> = [
+            ("etl:fresh".to_string(), fresh),
+            (
+                "etl:history".to_string(),
+                make_trigger_future("etl:history"),
+            ),
+            ("etl:paused".to_string(), paused),
+        ]
+        .into_iter()
+        .collect();
+        scheduler.reload(
+            triggers,
+            vec![
+                make_job("etl:fresh"),
+                make_job("etl:history"),
+                make_job("etl:paused"),
+            ],
+        );
+
+        let row = store
+            .get_job_state("etl:fresh")
+            .unwrap()
+            .expect("added job has a row");
+        assert_eq!(row.next_fire_at, fresh_next);
+
+        let row = store.get_job_state("etl:history").unwrap().unwrap();
+        assert_eq!(row.fire_count, 5, "an existing row is never overwritten");
+        assert_eq!(row.last_fired_at, Some(last));
+        assert_eq!(row.next_fire_at, Some(pending));
+
+        assert!(
+            store.get_job_state("etl:paused").unwrap().is_none(),
+            "a paused trigger gets no row"
         );
     }
 }
