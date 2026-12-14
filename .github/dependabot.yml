@@ -119,6 +119,16 @@ updates:
     groups:
       dotnet-sdk-minor-patch:
         update-types: [minor, patch]
+    ignore:
+      # Microsoft.Extensions 11 would push every consumer on net8.0/net10.0
+      # onto the 11 packages; NuGet gives apps on .NET 11 the newer version
+      # anyway. 10.0.x patches (serviced with .NET 10 LTS) still come through
+      # the group above. OpenTelemetry 1.21+ requires Extensions 11, so it is
+      # held back with it. When to lift both: #1035.
+      - dependency-name: "Microsoft.Extensions.*"
+        update-types: ["version-update:semver-major"]
+      - dependency-name: "OpenTelemetry*"
+        versions: [">= 1.21.0"]
 
   - package-ecosystem: gradle
     directory: /sdks/java
