@@ -60,8 +60,8 @@ moves to elliptic-curve 0.14.
 `chrono` is unmaintained (informational, no vulnerability, no patched
 version). It is a direct dependency of nine workspace crates and runs
 through ~95 source files, the DSL's schedule maths and the SDK's public
-types, so moving to jiff or time is its own piece of work, tracked in a
-follow-up issue. Revisit there.
+types, so moving to jiff or time is its own piece of work, tracked in
+#1028. Revisit there.
 """ },
     { id = "RUSTSEC-2026-0555", reason = """
 `chrono-tz` is unmaintained (informational, no vulnerability). It goes
