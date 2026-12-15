@@ -115,7 +115,7 @@ jobs:
       # other one runs build-mode none, as before. The version comes from
       # go.work, the highest floor of the three modules (the otel adapter
       # needs a newer Go than the core module's go.mod declares).
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         if: matrix.language == 'go'
         with:
           go-version-file: go.work
