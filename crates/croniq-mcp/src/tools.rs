@@ -1137,6 +1137,9 @@ impl CroniqMcp {
         Parameters(p): Parameters<EnqueueJobParams>,
     ) -> Result<String, McpError> {
         self.require_mutations()?;
+        // The rule `POST /v1/jobs`, `/v1/schedules` and `/v1/trigger` apply
+        // (security review 2026-12-15).
+        input::check_job_key(&p.job_key).map_err(invalid_input)?;
 
         let execution_id = if p.execution_id.is_empty() {
             Uuid::new_v4().to_string()
@@ -1305,6 +1308,9 @@ impl CroniqMcp {
         Parameters(p): Parameters<JobTriggerParams>,
     ) -> Result<String, McpError> {
         self.require_mutations()?;
+        // The rule `POST /v1/jobs`, `/v1/schedules` and `/v1/trigger` apply
+        // (security review 2026-12-15).
+        input::check_job_key(&p.job_key).map_err(invalid_input)?;
 
         let id = Uuid::new_v4();
         let now = Utc::now();
@@ -1950,6 +1956,9 @@ impl CroniqMcp {
         Parameters(p): Parameters<CreateJobParams>,
     ) -> Result<String, McpError> {
         self.require_mutations()?;
+        // The rule `POST /v1/jobs`, `/v1/schedules` and `/v1/trigger` apply
+        // (security review 2026-12-15).
+        input::check_job_key(&p.job_key).map_err(invalid_input)?;
         let store = self.require_store()?;
 
         if self.is_dsl_job(&p.job_key).await {
@@ -2117,6 +2126,9 @@ impl CroniqMcp {
         Parameters(p): Parameters<CreateScheduleParams>,
     ) -> Result<String, McpError> {
         self.require_mutations()?;
+        // The rule `POST /v1/jobs`, `/v1/schedules` and `/v1/trigger` apply
+        // (security review 2026-12-15).
+        input::check_job_key(&p.job_key).map_err(invalid_input)?;
         let store = self.require_store()?;
 
         if self.is_dsl_job(&p.job_key).await {
@@ -2866,6 +2878,96 @@ mod tests {
         let mut p = schedule_params("etl:nightly", "5m");
         p.calendar = Some("business".into());
         server.create_schedule(Parameters(p)).await.unwrap();
+    }
+
+    // ── job keys on the write tools (security review 2026-12-15) ──────
+
+    /// The keys `input::check_job_key` refuses, as the HTTP tests use them.
+    /// The long one is two-byte characters; the unit tests next to the check
+    /// pin that 256 of them pass.
+    fn invalid_job_keys() -> Vec<(&'static str, String)> {
+        vec![
+            ("empty", String::new()),
+            ("257 scalar values", "ä".repeat(257)),
+            ("newline", "api:job\nINFO forged record".into()),
+            ("ANSI escape", "api:\u{1b}[31mjob".into()),
+            ("leading space", " api:job".into()),
+        ]
+    }
+
+    /// The refusal leads with the code the HTTP endpoints answer with and
+    /// quotes the key on one line.
+    fn assert_invalid_job_key(label: &str, err: McpError) {
+        assert!(
+            err.message.starts_with("invalid_job_key"),
+            "{label}: {}",
+            err.message
+        );
+        assert!(!err.message.contains('\n'), "{label}: {:?}", err.message);
+        assert!(
+            !err.message.contains('\u{1b}'),
+            "{label}: {:?}",
+            err.message
+        );
+    }
+
+    #[tokio::test]
+    async fn create_schedule_and_create_job_refuse_an_invalid_job_key() {
+        for (label, key) in invalid_job_keys() {
+            let (server, sync) = make_server_with_croniqfile("");
+            let err = server
+                .create_schedule(Parameters(schedule_params(&key, "5m")))
+                .await
+                .unwrap_err();
+            assert_invalid_job_key(label, err);
+
+            let err = server
+                .create_job(Parameters(
+                    serde_json::from_value(serde_json::json!({ "job_key": key })).unwrap(),
+                ))
+                .await
+                .unwrap_err();
+            assert_invalid_job_key(label, err);
+
+            let store = server.store.as_ref().unwrap();
+            assert!(store.list_triggers(None).unwrap().is_empty(), "{label}");
+            assert!(store.list_job_definitions().unwrap().is_empty(), "{label}");
+            assert!(sync.calls().is_empty(), "{label}: {:?}", sync.calls());
+        }
+    }
+
+    #[tokio::test]
+    async fn enqueue_job_and_job_trigger_refuse_an_invalid_job_key() {
+        for (label, key) in invalid_job_keys() {
+            let server = make_server_with_mutations();
+            let err = server
+                .enqueue_job(Parameters(EnqueueJobParams {
+                    execution_id: String::new(),
+                    job_key: key.clone(),
+                    require: vec![],
+                    prefer: vec![],
+                    metadata: serde_json::Value::Null,
+                    timeout: None,
+                }))
+                .await
+                .unwrap_err();
+            assert_invalid_job_key(label, err);
+
+            let err = server.job_trigger(bare_trigger(&key)).await.unwrap_err();
+            assert_invalid_job_key(label, err);
+
+            assert_eq!(server.state.queue.read().await.len(), 0, "{label}");
+            assert!(
+                server
+                    .store
+                    .as_ref()
+                    .unwrap()
+                    .list_executions(&Default::default())
+                    .unwrap()
+                    .is_empty(),
+                "{label}: an execution row was written"
+            );
+        }
     }
 
     /// Review 2026-12-15, finding 5's sibling: the create tools treated an

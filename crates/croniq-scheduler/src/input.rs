@@ -152,6 +152,43 @@ pub fn shown(value: &str) -> String {
     }
 }
 
+/// Refuse a job key the API must not store or dispatch (security review
+/// 2026-12-15).
+///
+/// A job key travels into every `tracing!` line that names the job, into
+/// metric labels, alerts, the dashboard and each work assignment. Nothing
+/// checked it on the way in, so a caller could create a job whose key was
+/// empty, ~2 MB long, or carried CR/LF or ANSI escapes.
+///
+/// The rule is the runner SDKs' assignment guard, so server and runners agree
+/// on what a job key is: `sdks/dotnet/src/Croniq.Runner.Sdk/Internal/
+/// IdentifierGuard.cs` (and its siblings in every SDK) refuses an assignment
+/// whose key is empty, longer than 256 Unicode scalar values or carries a
+/// control character — such a job could be stored but never run. The server
+/// also refuses leading and trailing whitespace. The DSL grammar
+/// `namespace:name[:variant]` is deliberately not required: the API has always
+/// accepted other shapes. See [`croniq_config::validate::job_key_problem`],
+/// which the Croniqfile validator shares.
+///
+/// Only write paths run this. A lookup by key (`GET`/`DELETE
+/// /v1/jobs/{key}`) does not, so a row stored before the check can still be
+/// read and deleted.
+pub fn check_job_key(key: &str) -> Result<(), InputError> {
+    match croniq_config::validate::job_key_problem(key) {
+        None => Ok(()),
+        Some(problem) => Err(InputError::new(
+            "invalid_job_key",
+            format!(
+                "job key {} {}: a job key is 1 to {} characters, with no control characters \
+                 and no leading or trailing whitespace",
+                shown(key),
+                problem.describe(),
+                croniq_config::validate::MAX_JOB_KEY_CHARS,
+            ),
+        )),
+    }
+}
+
 /// Does `expr` look like a cron expression — `@daily`, or five to seven
 /// fields made only of cron tokens?
 ///
@@ -556,5 +593,64 @@ mod tests {
             check_calendar_rules("include {").unwrap_err().code,
             "invalid_rules"
         );
+    }
+
+    /// The rule the SDK assignment guards apply, plus surrounding whitespace.
+    /// Not the DSL grammar: the API accepts other shapes.
+    #[test]
+    fn job_key_accepts_what_the_runners_accept() {
+        for ok in [
+            "billing:invoice",
+            "billing:invoice:eu",
+            "plain-name",
+            "billing:monthly invoice",
+            "räumung:büro",
+            "🚀",
+        ] {
+            assert_eq!(check_job_key(ok), Ok(()), "{ok}");
+        }
+    }
+
+    /// 256 two-byte characters are 512 bytes and still a valid key; one more
+    /// is not. The bound counts scalar values, as the SDKs do.
+    #[test]
+    fn job_key_bound_counts_scalar_values_not_bytes() {
+        assert_eq!(check_job_key(&"ä".repeat(256)), Ok(()));
+        assert_eq!(check_job_key(&"🚀".repeat(256)), Ok(()));
+        let err = check_job_key(&"ä".repeat(257)).unwrap_err();
+        assert_eq!(err.code, "invalid_job_key");
+        assert!(err.message.contains("longer than 256"), "{}", err.message);
+    }
+
+    #[test]
+    fn job_key_refuses_empty_control_characters_and_surrounding_whitespace() {
+        for bad in [
+            "",
+            "api:job\nINFO forged",
+            "api:job\r",
+            "api:\u{1b}[31mred",
+            "api:\u{7f}",
+            "api:\u{85}",
+            "api:\u{9b}31m",
+            " api:job",
+            "api:job ",
+            "\tapi:job",
+        ] {
+            let err = check_job_key(bad).unwrap_err();
+            assert_eq!(err.code, "invalid_job_key", "{bad:?}");
+        }
+    }
+
+    /// The refusal quotes the key the way every other refusal here does:
+    /// capped, escaped, on one line — it goes into the `400` body and the
+    /// handler's warning.
+    #[test]
+    fn job_key_refusal_echoes_a_capped_single_line_key() {
+        let key = format!("api:\u{1b}[31m\n{}", "x".repeat(2_000_000));
+        let message = check_job_key(&key).unwrap_err().message;
+        assert!(message.len() < 400, "{} bytes", message.len());
+        assert!(!message.contains('\n'), "{message:?}");
+        assert!(!message.contains('\u{1b}'), "{message:?}");
+        assert!(message.contains("\\u{1b}"), "{message:?}");
     }
 }
