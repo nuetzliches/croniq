@@ -4,7 +4,33 @@ All notable changes to Croniq are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.52.0] - 2026-12-15
+
+The API refuses schedules it cannot run instead of storing them silently,
+a job's first fire survives a restart, and the follow-ups from the
+pre-release code and security reviews. Security updates for lettre (SMTP
+and header injection), cross-spawn, minimatch and `@nuxt/schema`.
+
+**Upgrading from 0.51**, the changes that can need action:
+
+- **`POST /v1/jobs/register` answers `400 invalid_schedule`** for a schedule
+  it cannot run, plain cron included (`0 2 * * *`), as `POST /v1/schedules`
+  already did. Before, the job was stored with `registered_no_schedule` and
+  never fired. The message names the Croniqfile translation; `croniq convert`
+  prints it too.
+- **A stored API trigger whose schedule no longer parses comes back paused
+  with a config fault** instead of firing. This hits `*/N` followed by
+  anything but wildcards (`*/5 2 * * *` used to run every 5 minutes around
+  the clock). `GET /v1/jobs/states` shows such a job as `disabled` with
+  `config_error`; re-register it with interval shorthand or a Croniqfile
+  schedule line.
+- **Intervals longer than ten years are refused**; before, they crashed the
+  server on every boot.
+- **Re-registering with `"timezone": ""` clears a stored timezone**; an empty
+  `timezone`, `calendar` or `window` now means unset everywhere.
+- **Jobs that have not fired yet get a `job_states` row**, so the overdue
+  badge and the `job_missed_fire` alert now cover them from registration on.
+
 
 ### Security
 

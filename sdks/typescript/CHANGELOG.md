@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.9.1 - 2026-12-15
+
+### Changed
+
+- **The `schedule` docs no longer promise crontab syntax.** The doc comment
+  said "a 5-field crontab expression", which the server never ran; it now
+  names interval shorthand (`5m`, `1h`) and Croniqfile schedule lines
+  (`every day at 02:00`), and says that the server refuses standard cron with
+  `400 invalid_schedule` (from 0.52) and `croniq convert` translates it
+  (#1004). No runtime change.
+- **Published through npm Trusted Publishing.** The release workflow trades
+  its GitHub OIDC token for a short-lived publish credential instead of a
+  stored npm token; provenance stays attached.
+- Dependency updates in the dev tooling (typescript-eslint, minimatch 11 via
+  an `overrides` entry, cross-spawn, `@types/node` patch). No runtime
+  dependency changed.
+
 ## 0.9.0 - 2026-10-26
 
 ### Changed
