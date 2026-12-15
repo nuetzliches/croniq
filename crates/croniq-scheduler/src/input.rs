@@ -16,7 +16,7 @@
 //! its host hook. Each function treats `None` and an empty string as "unset",
 //! the convention the update endpoints use to clear a field.
 
-use crate::schedule::Schedule;
+use crate::schedule::{MAX_INTERVAL_SECONDS, Schedule};
 use crate::trigger::TimeWindow;
 
 /// Why a value was refused: a stable machine-readable `code` (the `error`
@@ -61,7 +61,8 @@ pub fn schedule_from_expr(expr: &str) -> Option<Schedule> {
 }
 
 /// The interval shorthand an API trigger may carry: `"300"`, `"30s"`, `"5m"`,
-/// `"1h"` or `"*/N * * * *"` (every N minutes).
+/// `"1h"` or `"*/N * * * *"` (every N minutes), at most
+/// [`MAX_INTERVAL_SECONDS`] long.
 ///
 /// The `*/N` form is the one cron expression accepted, and only with every
 /// other field a wildcard. It used to look at the first field alone, so
@@ -69,30 +70,124 @@ pub fn schedule_from_expr(expr: &str) -> Option<Schedule> {
 /// 5-minute interval (issue #1004). Any other field restricts *when* the
 /// interval runs, which an interval cannot say, so such an expression is not
 /// shorthand and [`check_schedule`] refuses it.
+///
+/// Every form is an interval counted from when the trigger is built — the
+/// registration, or the restart that rebuilds it — not aligned to the clock
+/// as cron's steps are: `*/15 * * * *` registered at 10:03 fires at 10:18,
+/// 10:33, … where cron fires at 10:15, 10:30. The Croniqfile's
+/// `every 15 minutes` behaves the same; the DSL has no clock-aligned
+/// sub-daily form, only wall-clock times (`every day at 02:00`, weekday and
+/// monthly lines).
 pub fn parse_interval_seconds(s: &str) -> Option<u64> {
+    match interval_shorthand(s)? {
+        Shorthand::Seconds(n) => Some(n),
+        Shorthand::TooLong => None,
+    }
+}
+
+/// What [`interval_shorthand`] found.
+enum Shorthand {
+    /// A usable interval.
+    Seconds(u64),
+    /// Shorthand in form, but longer than [`MAX_INTERVAL_SECONDS`] — or too
+    /// long to compute at all. `v * 3600` used to be unchecked: a panic in a
+    /// debug build, a wrapped interval in a release one, and an unwrapped one
+    /// panicked chrono when the trigger was built (review 2026-12-15).
+    TooLong,
+}
+
+/// Recognise interval shorthand by its form first and its size second, so a
+/// value that is shorthand but too long is refused as exactly that rather
+/// than as "does not parse".
+fn interval_shorthand(s: &str) -> Option<Shorthand> {
     let s = s.trim();
-    if let Ok(n) = s.parse::<u64>() {
-        return Some(n);
-    }
-    if let Some(n) = s.strip_suffix('s') {
-        return n.parse().ok();
-    }
-    if let Some(n) = s.strip_suffix('m') {
-        return n.parse::<u64>().ok().map(|v| v * 60);
-    }
-    if let Some(n) = s.strip_suffix('h') {
-        return n.parse::<u64>().ok().map(|v| v * 3600);
-    }
-    if let Some(rest) = s.strip_prefix("*/") {
+    let (count, unit) = if let Some(rest) = s.strip_prefix("*/") {
         let mut fields = rest.split_whitespace();
-        let n = fields.next()?.parse::<u64>().ok()?;
+        let n = fields.next()?;
         let others: Vec<&str> = fields.collect();
         // `*/N` alone, or `*/N * * * *`: nothing else may narrow it.
-        if others.is_empty() || (others.len() == 4 && others.iter().all(|f| *f == "*")) {
-            return Some(n * 60);
+        if !(others.is_empty() || (others.len() == 4 && others.iter().all(|f| *f == "*"))) {
+            return None;
         }
+        (n, 60)
+    } else if let Some(n) = s.strip_suffix('s') {
+        (n, 1)
+    } else if let Some(n) = s.strip_suffix('m') {
+        (n, 60)
+    } else if let Some(n) = s.strip_suffix('h') {
+        (n, 3600)
+    } else {
+        (s, 1)
+    };
+    // `u64::from_str` takes one leading `+`; the shorthand always did.
+    let digits = count.strip_prefix('+').unwrap_or(count);
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
     }
-    None
+    match digits.parse::<u64>().ok().and_then(|n| n.checked_mul(unit)) {
+        Some(n) if n <= MAX_INTERVAL_SECONDS => Some(Shorthand::Seconds(n)),
+        _ => Some(Shorthand::TooLong),
+    }
+}
+
+/// How many characters of a caller's value a refusal quotes.
+const ECHO_MAX_CHARS: usize = 100;
+
+/// A caller's value as a refusal quotes it: at most [`ECHO_MAX_CHARS`]
+/// characters and an ellipsis, Debug-quoted so a newline or other control
+/// character prints escaped.
+///
+/// The refusal goes into the `400` body and into the `tracing::warn!` of the
+/// handler that refused it. Echoed whole, an authenticated caller could write
+/// up to the request body limit (~2 MB) into one log line per request, and a
+/// newline in it split the line and could forge the next one (security
+/// review 2026-12-15, S2).
+pub fn shown(value: &str) -> String {
+    let mut chars = value.chars();
+    let head: String = chars.by_ref().take(ECHO_MAX_CHARS).collect();
+    if chars.next().is_some() {
+        format!("{head:?}…")
+    } else {
+        format!("{head:?}")
+    }
+}
+
+/// Does `expr` look like a cron expression — `@daily`, or five to seven
+/// fields made only of cron tokens?
+///
+/// It used to want a `*` as well, so a fully specified line such as
+/// `0 2 1 1 1` got no hint (review 2026-12-15, finding 9). Five and six
+/// fields are the common forms; seven is Quartz with a year. A DSL line never
+/// qualifies: its words are not cron tokens.
+fn looks_like_cron(expr: &str) -> bool {
+    let expr = expr.trim();
+    if expr.starts_with('@') {
+        return true;
+    }
+    let fields: Vec<&str> = expr.split_whitespace().collect();
+    (5..=7).contains(&fields.len())
+        && fields.iter().all(|f| is_cron_field(f))
+        && fields
+            .iter()
+            .any(|f| f.bytes().any(|b| b.is_ascii_digit() || b == b'*'))
+}
+
+/// One cron field: numbers, `*`, `?`, month and weekday names, joined by
+/// `,`, `-`, `/` or `#`, with the `L`/`W` suffixes some dialects allow.
+fn is_cron_field(field: &str) -> bool {
+    const NAMES: [&str; 19] = [
+        "jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec", "sun",
+        "mon", "tue", "wed", "thu", "fri", "sat",
+    ];
+    field.split([',', '-', '/', '#']).all(|part| {
+        let lower = part.to_ascii_lowercase();
+        let number = lower.trim_end_matches(['l', 'w']);
+        part == "*"
+            || part == "?"
+            || NAMES.contains(&lower.as_str())
+            || matches!(lower.as_str(), "l" | "lw")
+            || (!number.is_empty() && number.bytes().all(|b| b.is_ascii_digit()))
+    })
 }
 
 /// What to say about a refused `expr` that looks like a cron expression.
@@ -103,38 +198,67 @@ pub fn parse_interval_seconds(s: &str) -> Option<u64> {
 /// fired. The CLI already translates cron (`croniq convert`); the refusal
 /// names the translation when the converter has one, so the caller can
 /// resend it, and points at the command otherwise.
+///
+/// A translation to an interval is never called "equivalent", warnings or
+/// not: the interval counts from registration, cron's steps from the top of
+/// the hour, so `0 */2 * * *` and `every 2 hours` fire at different times
+/// (review 2026-12-15, finding 4).
 fn cron_hint(expr: &str) -> Option<String> {
-    let looks_like_cron = expr.trim_start().starts_with('@')
-        || (expr.split_whitespace().count() >= 5 && expr.contains('*'));
-    if !looks_like_cron {
+    if !looks_like_cron(expr) {
         return None;
     }
-    match croniq_config::convert::convert(expr) {
-        Ok(converted) if converted.warnings.is_empty() => Some(format!(
-            "; standard cron is not accepted here, its Croniqfile equivalent is \"{}\" (`croniq convert`)",
-            converted.schedule
-        )),
-        Ok(converted) => Some(format!(
-            "; standard cron is not accepted here, the closest Croniqfile equivalent is \"{}\" (run `croniq convert` to see what it leaves out)",
-            converted.schedule
-        )),
-        Err(_) => Some(
+    let Ok(converted) = croniq_config::convert::convert(expr) else {
+        return Some(
             "; standard cron is not accepted here, translate it with `croniq convert`".to_string(),
-        ),
-    }
+        );
+    };
+    let schedule = shown(&converted.schedule);
+    let interval = matches!(
+        schedule_from_expr(&converted.schedule),
+        Some(Schedule::Interval { .. })
+    );
+    Some(if interval {
+        format!(
+            "; standard cron is not accepted here, the closest Croniqfile schedule is {schedule}, \
+             which counts from when the job is registered rather than from the top of the hour \
+             as cron does (`croniq convert`)"
+        )
+    } else if converted.warnings.is_empty() {
+        format!(
+            "; standard cron is not accepted here, its Croniqfile equivalent is {schedule} (`croniq convert`)"
+        )
+    } else {
+        format!(
+            "; standard cron is not accepted here, the closest Croniqfile equivalent is {schedule} (run `croniq convert` to see what it leaves out)"
+        )
+    })
 }
 
 /// Refuse a `cron_expression` the loader could not turn into a schedule
 /// (P-6). Absent is allowed — a trigger row without an expression is how a
 /// schedule is parked — but a blank one is not: it is the same "never fires"
 /// as a typo, reached by a different keystroke.
+///
+/// Interval shorthand longer than [`MAX_INTERVAL_SECONDS`] is refused with
+/// its own message: the loader cannot build it either, and before the cap it
+/// was stored and panicked the scheduler (review 2026-12-15).
 pub fn check_schedule(expr: Option<&str>) -> Result<(), InputError> {
     let Some(expr) = expr else { return Ok(()) };
+    if let Some(Shorthand::TooLong) = interval_shorthand(expr) {
+        return Err(InputError::new(
+            "invalid_schedule",
+            format!(
+                "schedule {} is longer than the longest interval allowed (10 years); a job that fires that rarely is a `once at …` schedule",
+                shown(expr)
+            ),
+        ));
+    }
     let refuse = || {
         InputError::new(
             "invalid_schedule",
             format!(
-                "schedule '{expr}' does not parse: use interval shorthand (\"30s\", \"5m\", \"1h\", \"*/5 * * * *\") or a Croniqfile schedule line (\"every day at 02:00\"){}",
+                "schedule {} does not parse: use interval shorthand (\"30s\", \"5m\", \"1h\", \"*/5 * * * *\") or a Croniqfile schedule line (\"every day at 02:00\"){}",
+                shown(expr),
                 cron_hint(expr).unwrap_or_default()
             ),
         )
@@ -150,6 +274,18 @@ pub fn check_schedule(expr: Option<&str>) -> Result<(), InputError> {
     }
 }
 
+/// The stored form of an optional field the checks here treat as unset:
+/// `None` for an absent, empty or blank value, the value otherwise.
+///
+/// The checks pass `""` as "unset", so a handler that stored the request
+/// field as sent wrote `Some("")`: a zone `timezone::parse` refuses and a
+/// calendar nobody defines, and the loader paused the job for either
+/// (review 2026-12-15, finding 5). Every create path runs its optional
+/// strings through this before writing them.
+pub fn unset_if_empty(value: Option<String>) -> Option<String> {
+    value.filter(|v| !v.trim().is_empty())
+}
+
 /// Refuse a daily `window` that does not parse as `HH:MM..HH:MM` (P-6).
 pub fn check_window(window: Option<&str>) -> Result<(), InputError> {
     let Some(window) = window.filter(|w| !w.is_empty()) else {
@@ -160,7 +296,10 @@ pub fn check_window(window: Option<&str>) -> Result<(), InputError> {
     } else {
         Err(InputError::new(
             "invalid_window",
-            format!("window '{window}' does not parse: expected HH:MM..HH:MM, e.g. 02:00..06:00"),
+            format!(
+                "window {} does not parse: expected HH:MM..HH:MM, e.g. 02:00..06:00",
+                shown(window)
+            ),
         ))
     }
 }
@@ -171,6 +310,15 @@ pub fn check_timezone(timezone: Option<&str>) -> Result<(), InputError> {
     let Some(name) = timezone.filter(|t| !t.is_empty()) else {
         return Ok(());
     };
+    // The did-you-mean message quotes the value whole. A zone name is a few
+    // dozen characters of ASCII; anything else gets the capped echo instead
+    // (security review 2026-12-15, S2).
+    if name.chars().count() > ECHO_MAX_CHARS || name.chars().any(char::is_control) {
+        return Err(InputError::new(
+            "unknown_timezone",
+            format!("unknown timezone {}", shown(name)),
+        ));
+    }
     croniq_config::timezone::parse(name)
         .map(|_| ())
         .map_err(|e| InputError::new("unknown_timezone", e.to_string()))
@@ -262,6 +410,113 @@ mod tests {
                 check_schedule(Some(narrowed)).unwrap_err().code,
                 "invalid_schedule",
                 "{narrowed}"
+            );
+        }
+    }
+
+    /// Review 2026-12-15, finding 3: `9999999999999s` passed the check, was
+    /// stored, and panicked when the trigger was built — on every boot.
+    #[test]
+    fn schedule_refuses_an_interval_longer_than_the_maximum() {
+        for too_long in ["9999999999999s", "9999999999999", "999999999m", "99999999h"] {
+            let err = check_schedule(Some(too_long)).unwrap_err();
+            assert_eq!(err.code, "invalid_schedule", "{too_long}");
+            assert!(err.message.contains("10 years"), "{}", err.message);
+            assert!(schedule_from_expr(too_long).is_none(), "{too_long}");
+        }
+        assert_eq!(check_schedule(Some("87600h")), Ok(()), "ten years is fine");
+    }
+
+    /// The multiplication itself overflowed (`v * 3600`): a panic in a debug
+    /// build, a wrapped, wrong interval in a release one.
+    #[test]
+    fn interval_shorthand_does_not_overflow() {
+        for huge in [
+            "6000000000000000h",
+            "400000000000000000m",
+            "*/400000000000000000",
+        ] {
+            assert_eq!(parse_interval_seconds(huge), None, "{huge}");
+            assert!(check_schedule(Some(huge)).is_err(), "{huge}");
+        }
+    }
+
+    /// Review 2026-12-15, finding 4: an interval counts from registration,
+    /// cron's steps from the top of the hour — `0 */2 * * *` is not
+    /// "equivalent" to `every 2 hours`, only the closest the DSL has.
+    #[test]
+    fn a_cron_that_becomes_an_interval_is_called_closest_not_equivalent() {
+        for cron in ["0 */2 * * *", "* * * * *", "0 * * * *", "@hourly"] {
+            let err = check_schedule(Some(cron)).unwrap_err();
+            assert!(
+                !err.message.contains("equivalent is"),
+                "{cron}: {}",
+                err.message
+            );
+            assert!(err.message.contains("closest"), "{cron}: {}", err.message);
+            assert!(
+                err.message.contains("croniq convert"),
+                "{cron}: {}",
+                err.message
+            );
+        }
+        // A wall-clock translation is still exact.
+        let err = check_schedule(Some("0 2 * * *")).unwrap_err();
+        assert!(err.message.contains("equivalent is"), "{}", err.message);
+    }
+
+    /// Review 2026-12-15, finding 9: the cron heuristic wanted a `*`, so a
+    /// fully specified cron got no hint.
+    #[test]
+    fn a_cron_without_a_wildcard_still_gets_the_hint() {
+        for cron in [
+            "0 2 1 1 1",
+            "30 2 1-5 1,6 0",
+            "0 9 1 JAN MON-FRI",
+            "0 0 2 1 1 1",
+        ] {
+            let err = check_schedule(Some(cron)).unwrap_err();
+            assert!(
+                err.message.contains("croniq convert"),
+                "{cron}: {}",
+                err.message
+            );
+        }
+        // Five words that are not cron stay without cron talk.
+        let err = check_schedule(Some("every second friday of june")).unwrap_err();
+        assert!(!err.message.contains("croniq convert"), "{}", err.message);
+    }
+
+    /// Security review 2026-12-15, S2: the refusal echoed the raw input in
+    /// full into the 400 body and the `tracing::warn!` of register — up to the
+    /// body limit, newlines included, which split and flooded log lines.
+    #[test]
+    fn a_refusal_echoes_a_capped_single_line_value() {
+        let long = "x".repeat(10_000);
+        for err in [
+            check_schedule(Some(&long)).unwrap_err(),
+            check_window(Some(&long)).unwrap_err(),
+            check_timezone(Some(&long)).unwrap_err(),
+        ] {
+            assert!(
+                err.message.len() < 1_000,
+                "{}: {} bytes",
+                err.code,
+                err.message.len()
+            );
+            assert!(err.message.contains('…'), "{}", err.message);
+        }
+        let forged = "5m\nINFO forged log line\r\n";
+        for err in [
+            check_schedule(Some(forged)).unwrap_err(),
+            check_window(Some(forged)).unwrap_err(),
+            check_timezone(Some(forged)).unwrap_err(),
+        ] {
+            assert!(
+                !err.message.contains('\n') && !err.message.contains('\r'),
+                "{}: {:?}",
+                err.code,
+                err.message
             );
         }
     }

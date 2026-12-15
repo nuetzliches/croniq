@@ -31,6 +31,13 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   write into a zeroed `[0u8; 32]` scratch array that was then copied into the
   key; the copy is gone, and with it CodeQL's reading of the zero initialiser
   as a hard-coded key. The derived key is unchanged (golden-vector test).
+- **The TypeScript SDK release job pins npm** to 11.21.3 instead of
+  installing whatever `npm@^11.5.1` resolves to. The job publishes through
+  npm Trusted Publishing, so a compromised npm 11.x release would have run
+  with publish rights. Dependabot does not see the pin; it is raised by hand.
+- **The Java SDK's Gradle wrapper verifies its distribution**
+  (`distributionSha256Sum` for Gradle 9.9.4), so a tampered download fails
+  instead of running the build.
 
 ### Fixed
 
@@ -40,7 +47,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   client checking the status code alone believed the job was scheduled while
   it never fired. It is now `400 invalid_schedule` with the message the
   schedule endpoints already used; for a cron expression the message names the
-  Croniqfile equivalent `croniq convert` produces (`every day at 02:00`).
+  Croniqfile translation `croniq convert` produces (`every day at 02:00`).
   Nothing is stored. Standard cron stays unsupported on purpose: the
   converter is lossy for some expressions (month field, `dom` together with
   `dow`), and the stored value is what the scheduler runs. A refused timezone
@@ -51,9 +58,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   ("every 5 minutes during 02:xx") ran every 5 minutes around the clock. It is
   refused now, on register and on `POST`/`PUT /v1/schedules` and the MCP tools
   alike. **Upgrade note:** a trigger stored with such an expression before
-  this release no longer loads; the boot log names it (`API-registered job
-  left out of the scheduler: its stored schedule does not parse`) — register
-  it again with interval shorthand or a Croniqfile schedule line.
+  this release no longer runs; it is paused with a config fault (`stored
+  schedule "…" does not parse`) shown in `GET /v1/jobs/states` and the
+  dashboard — register it again with interval shorthand or a Croniqfile
+  schedule line.
 - **A job's first fire survives a restart** (#1005). The `job_states` row a
   restart restores the pending fire from was written by the first fire alone,
   so a job whose first fire fell into server downtime was rebuilt from the new
@@ -63,8 +71,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   jobs alike. The scheduler now writes the row with the computed
   `next_fire_at` when it takes a job and none exists yet: on `AddJob` (register
   and the other API routes), at boot for every trigger after the restore, and
-  on a reload for the jobs it adds. An existing row is left to the fire and
-  restore paths, and a paused trigger gets none.
+  on a reload for the jobs it adds. A paused trigger gets none.
 - **The schedule wording in the OpenAPI spec, the SDK docs and the
   dashboard** no longer invites cron: the `schedule` field of
   `POST /v1/jobs/register` read `Interval: 5m, 1h, 300, or */5 * * * *`, the
@@ -96,6 +103,67 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   the rest, so the jobs in it go missing without anything failing; the CLI is
   the check before a deploy, so there it is an error (exit 1, and `compile`
   prints no JSON). The server's behaviour is unchanged.
+- **A job's `job_states` row follows its schedule.** The row was written at
+  registration and otherwise only by a fire or a skip, so a re-registration,
+  `PUT /v1/schedules`, a calendar change or a Croniqfile reload that moved the
+  pending fire left the old `next_fire_at` in it until the next fire — for new
+  jobs and for jobs that had fired before. The watchdog raised
+  `job_missed_fire` for a fire that was never due, `croniq_job_overdue` went
+  to 1, and a restart past the old instant restored it and caught up a fire
+  the current schedule never had. The scheduler now rewrites the row whenever
+  a trigger it takes names a different `next_fire_at`, keeping `fire_count`
+  and `last_fired_at`.
+- **A stored API schedule that no longer parses is reported, not dropped.**
+  A trigger stored before the API refused such values (`*/5 2 * * *` from
+  0.51, or an over-long interval) left the scheduler with one boot log line,
+  and silently on every reload and job edit. The job now stays in the
+  scheduler paused, with a config fault that `GET /v1/jobs/states` and the
+  dashboard show (`stored schedule "…" does not parse …`), on boot, reload and
+  edit alike; re-registering it with a valid schedule clears the fault.
+- **An over-long interval no longer crashes the server.** `"schedule":
+  "9999999999999s"` passed the check, was stored, and panicked the scheduler
+  when the trigger was built — on every boot after. The shorthand arithmetic
+  is checked, intervals are capped at 10 years (refused with `400
+  invalid_schedule` naming the cap, and by `croniq validate` for
+  `every N hours` in a Croniqfile), and the next-fire computation can no
+  longer panic on a row stored before the cap: such a job is paused with a
+  config fault.
+- **An empty `timezone`, `calendar` or `window` is stored as unset.**
+  `POST /v1/jobs/register`, `POST /v1/schedules`, `POST /v1/calendars` and the
+  MCP create tools passed `""` through their checks as "unset" but stored it
+  as `""`, which the loader cannot parse: the job was paused (an unknown zone
+  or calendar). Register with `"timezone": ""` also overwrote a zone set
+  before; it now clears it, as the update endpoints do. Rows already stored
+  with `""` read as unset.
+- **The Croniqfile watcher reacts to the Croniqfile only.** It watches the
+  file's directory (editors save by rename) and reloaded on every change in
+  it; with `croniq.db` next to the Croniqfile, each SQLite WAL write reloaded
+  the configuration. Only events on the config file itself count now,
+  including a rename onto it.
+- **A cron expression refused by the API is no longer called "equivalent" to
+  an interval.** `0 */2 * * *` was answered with "its Croniqfile equivalent is
+  `every 2 hours`", but an interval counts from registration while cron's
+  steps are aligned to the clock. A translation to an interval is now "the
+  closest Croniqfile schedule" with that difference named, and the OpenAPI
+  spec says that `*/N` and interval shorthand count from registration. A
+  fully specified cron line without `*` (`0 2 1 1 1`) now gets the hint too.
+- **A refused schedule, window or timezone is echoed capped and on one line.**
+  The `400` message and the server's warning quoted the caller's value in
+  full, up to the request body limit and with its newlines, which flooded and
+  split log lines. It is cut after 100 characters and printed with control
+  characters escaped.
+
+### Changed
+
+- **`devstack.toml` needs devstack 0.48.0 and is up to date with 0.54.0**
+  (`reviewed = "0.54.0"`). The dashboard is a shortcut card at the top of
+  devstack's dashboard (`shortcut = true`, the reason for 0.48.0). A change to
+  `ui/package-lock.json` restarts vite, and since devstack 0.54.0 that start
+  runs `npm ci` in the main tree too, so a pull with new packages no longer
+  leaves the dev server on the old `node_modules`. `[prepare] warm =
+  ["origin/main"]` has the daemon install them for origin/main ahead, so the
+  first worktree lane after a lockfile change copies them from the store. The
+  services themselves are unchanged.
 
 ## [0.51.1] - 2026-11-10
 
@@ -151,16 +219,6 @@ advisories, and a batch of dependency updates.
   version stamp).
 
 ### Changed
-
-- **`devstack.toml` needs devstack 0.48.0 and is up to date with 0.54.0**
-  (`reviewed = "0.54.0"`). The dashboard is a shortcut card at the top of
-  devstack's dashboard (`shortcut = true`, the reason for 0.48.0). A change to
-  `ui/package-lock.json` restarts vite, and since devstack 0.54.0 that start
-  runs `npm ci` in the main tree too, so a pull with new packages no longer
-  leaves the dev server on the old `node_modules`. `[prepare] warm =
-  ["origin/main"]` has the daemon install them for origin/main ahead, so the
-  first worktree lane after a lockfile change copies them from the store. The
-  services themselves are unchanged.
 
 - **The live view's Expand / Collapse toggle sits in the card header**, next
   to the other controls, and appears only when there are more jobs than the

@@ -14,6 +14,7 @@ use axum::{
 use chrono::Utc;
 use croniq_auth::CallerContext;
 use croniq_auth::context::Scope;
+use croniq_scheduler::input::unset_if_empty;
 use croniq_store::models::TriggerDefinition;
 use serde::Deserialize;
 use uuid::Uuid;
@@ -209,9 +210,11 @@ pub async fn handle_create(
         trigger_id: Uuid::new_v4().to_string(),
         job_key: req.job_key,
         cron_expression: req.cron_expression,
-        timezone: req.timezone,
-        calendar: req.calendar,
-        window: req.window,
+        // The checks above pass `""` as unset; store it as such (review
+        // 2026-12-15), as the update handler does.
+        timezone: unset_if_empty(req.timezone),
+        calendar: unset_if_empty(req.calendar),
+        window: unset_if_empty(req.window),
         not_before: None,
         not_after: None,
         enabled: req.enabled,
@@ -803,6 +806,41 @@ mod tests {
             SchedulerCommand::AddJob { job, .. } => assert_eq!(
                 job.schedule_summary, "10m",
                 "the scheduler must run the schedule the request edited"
+            ),
+            other => panic!("expected AddJob, got {other:?}"),
+        }
+    }
+
+    /// Review 2026-12-15, finding 5's sibling: `POST /v1/schedules` treated
+    /// an empty `timezone`, `calendar` or `window` as unset in its checks and
+    /// stored `""` — a zone the loader cannot parse and a calendar it cannot
+    /// find, either of which paused the job.
+    #[tokio::test]
+    async fn create_schedule_with_empty_optional_fields_stores_none() {
+        let store = make_store();
+        let (state, mut sched_rx) = make_state_sched(vec![], Arc::clone(&store));
+
+        let (status, body) = post_json(
+            server_router(state),
+            "/v1/schedules",
+            serde_json::json!({
+                "job_key": "api:blank",
+                "cron_expression": "1m",
+                "timezone": "",
+                "calendar": "",
+                "window": "",
+            }),
+        )
+        .await;
+        assert_eq!(status, 201, "{body}");
+        let stored = &store.list_triggers(Some("api:blank")).unwrap()[0];
+        assert_eq!(stored.timezone, None);
+        assert_eq!(stored.calendar, None);
+        assert_eq!(stored.window, None);
+        match sched_rx.try_recv().expect("AddJob pushed") {
+            SchedulerCommand::AddJob { trigger, .. } => assert_eq!(
+                trigger.state,
+                croniq_scheduler::trigger::TriggerState::Armed
             ),
             other => panic!("expected AddJob, got {other:?}"),
         }

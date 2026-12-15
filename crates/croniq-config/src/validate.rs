@@ -433,6 +433,22 @@ fn validate_schedule_kind(sched: &ScheduleNode, diags: &mut Vec<Diagnostic>) {
                     span: sched.span.into(),
                 });
             }
+            // `u32` saturates near 136 years; compare in `u64`. Past the cap
+            // the scheduler cannot build the schedule (review 2026-12-15).
+            let exact = u64::from(*count)
+                * match unit {
+                    IntervalUnit::Seconds => 1,
+                    IntervalUnit::Minutes => 60,
+                    IntervalUnit::Hours => 3600,
+                };
+            if exact > crate::schedule::MAX_INTERVAL_SECONDS {
+                diags.push(Diagnostic {
+                    severity: Severity::Error,
+                    message: "interval must not be longer than 10 years; a job that fires that rarely is a `once at …` schedule"
+                        .into(),
+                    span: sched.span.into(),
+                });
+            }
         }
         ScheduleKind::Weekdays { .. } => {}
         ScheduleKind::Monthly { .. } => {}
@@ -2259,6 +2275,24 @@ job a:b { every 5 minutes }",
                 .iter()
                 .any(|d| d.severity == Severity::Error && d.message.contains("mutually exclusive")),
             "expected mutual-exclusion error, got: {diags:?}"
+        );
+    }
+
+    /// Review 2026-12-15: `every 4294967295 hours` validated clean and the
+    /// scheduler panicked computing its first fire.
+    #[test]
+    fn an_interval_longer_than_ten_years_errors() {
+        let diags = validate_src(r#"job etl:sync { every 4294967295 hours }"#);
+        assert!(
+            diags
+                .iter()
+                .any(|d| d.severity == Severity::Error && d.message.contains("10 years")),
+            "expected a too-long error, got: {diags:?}"
+        );
+        let diags = validate_src(r#"job etl:sync { every 87600 hours }"#);
+        assert!(
+            !diags.iter().any(|d| d.message.contains("10 years")),
+            "ten years is allowed, got: {diags:?}"
         );
     }
 

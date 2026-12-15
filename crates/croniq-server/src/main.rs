@@ -563,7 +563,7 @@ async fn main() -> Result<()> {
     // Reconcile API/runner-registered jobs from DB (not in Croniqfile)
     {
         use croniq_server::loader::{
-            job_config_from_definition, resolve_calendars, trigger_from_definition,
+            api_trigger_or_fault, job_config_from_definition, resolve_calendars,
         };
 
         let now = chrono::Utc::now();
@@ -607,7 +607,11 @@ async fn main() -> Result<()> {
                     continue;
                 }
 
-                if let Some(built) = trigger_from_definition(def, &resolved, now) {
+                // A stored schedule that no longer parses — e.g. `*/5 2 * * *`,
+                // which read as a plain 5-minute interval until #1004 — comes
+                // back paused with a config fault rather than left out with a
+                // log line nobody reads (review 2026-12-15).
+                if let Some(built) = api_trigger_or_fault(def, &resolved, now) {
                     let job_config = job_config_from_definition(def, job_def.as_ref());
                     jobs.push(job_config);
                     triggers.insert(def.job_key.clone(), built.trigger);
@@ -619,19 +623,6 @@ async fn main() -> Result<()> {
                             .insert(def.job_key.clone(), reason);
                     }
                     api_count += 1;
-                } else if def.cron_expression.is_some() {
-                    // A stored schedule the loader cannot build. The API
-                    // refuses such values on write; this is a row written
-                    // before it did — e.g. `*/5 2 * * *`, which read as a
-                    // plain 5-minute interval until #1004. Name it rather
-                    // than drop the job without a word.
-                    tracing::warn!(
-                        job_key = %def.job_key,
-                        schedule = ?def.cron_expression,
-                        "API-registered job left out of the scheduler: its stored schedule does \
-                         not parse. Re-register it with interval shorthand or a Croniqfile \
-                         schedule line (`croniq convert` translates cron)."
-                    );
                 }
             }
             if api_count > 0 {
