@@ -220,7 +220,7 @@ Publishing is fully automated by [`typescript-sdk-release.yml`](../../.github/wo
 
 The workflow re-runs typecheck, lint, unit tests, build, and the full conformance suite against the freshly built artefact, then `npm publish --provenance --access public`. Pre-release tags (anything with a `-`, e.g. `ts-sdk-v0.2.0-rc.1`) publish under the `next` npm dist-tag so `npm install @nuetzliches/croniq-runner` keeps pointing at the latest stable.
 
-Prerequisite: a repo admin must set the `NPM_TOKEN` secret (an npm automation or granular token with publish rights to the `@croniq` scope) once.
+Publishing uses npm [Trusted Publishing](https://docs.npmjs.com/trusted-publishers): the workflow exchanges its GitHub OIDC token for a short-lived publish credential, so there is no npm token to rotate. One-time setup on npmjs.com: package `@nuetzliches/croniq-runner` → Settings → Trusted Publisher, GitHub Actions, repository `nuetzliches/croniq`, workflow `typescript-sdk-release.yml`.
 
 ## Compatibility matrix
 
