@@ -61,7 +61,8 @@ pub enum JobError {
         expected: &'static str,
     },
     /// A value one of the shared write-time checks refused
-    /// (`croniq_scheduler::input`): `invalid_schedule`, `unknown_timezone`.
+    /// (`croniq_scheduler::input`): `invalid_job_key`, `invalid_schedule`,
+    /// `unknown_timezone`.
     /// Same body as the `ValidationError` the schedule endpoints answer with.
     Invalid(croniq_scheduler::input::InputError),
 }
@@ -549,6 +550,10 @@ pub async fn handle_create(
         .as_ref()
         .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
 
+    // Before anything reads or writes under the key (security review
+    // 2026-12-15): see `check_job_key`.
+    croniq_scheduler::input::check_job_key(&req.job_key).map_err(JobError::Invalid)?;
+
     if is_dsl_managed(&state, &req.job_key).await {
         return Err(JobError::DslManaged {
             job_key: req.job_key,
@@ -748,8 +753,10 @@ pub async fn handle_delete(
     // after that would tell the caller the delete did not happen when it
     // half did.
     if let Err(e) = store.delete_job_state(&job_key) {
+        // The path key is unchecked — lookups must still reach a legacy row
+        // that breaks `check_job_key` — so it is logged capped, on one line.
         tracing::warn!(
-            job_key = %job_key,
+            job_key = %croniq_scheduler::input::shown(&job_key),
             error = %e,
             "deleted the job definition but could not clear its job_states row"
         );
@@ -911,14 +918,23 @@ pub async fn handle_register(
         .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
     let now = Utc::now();
 
+    // The key first: it names the job in every warning below, and a key the
+    // runners would refuse must not be stored at all (security review
+    // 2026-12-15, see `check_job_key`). Logged through `shown`, capped and
+    // on one line, because it is exactly the value that was refused.
+    if let Err(e) = croniq_scheduler::input::check_job_key(&req.job_key) {
+        tracing::warn!(
+            job_key = %croniq_scheduler::input::shown(&req.job_key),
+            reason = %e,
+            "job registration rejected: invalid job key"
+        );
+        return Err(JobError::Invalid(e));
+    }
+
     // Reject an unknown IANA zone at the request that introduced it (issue
     // #426). The loader would fail the resulting trigger closed anyway, but a
     // registration that can never fire should not report success — a runner
     // that registers `Europe/Berln` at boot must find out at boot.
-    //
-    // The job key is logged through `shown` here: nothing has checked it yet,
-    // and the caller's value is capped and kept on one line, like the reason
-    // (security review 2026-12-15, S2).
     if let Err(e) = croniq_scheduler::input::check_timezone(req.timezone.as_deref()) {
         tracing::warn!(
             job_key = %croniq_scheduler::input::shown(&req.job_key),
@@ -2783,6 +2799,122 @@ mod tests {
         assert_eq!(status, 400);
         assert_eq!(body["error"], "unknown_timezone");
         assert!(store.get_job_definition("sdk:tz").unwrap().is_none());
+    }
+
+    // --- job keys on the write paths (security review 2026-12-15) ---
+
+    /// Assert one refusal: `400 invalid_job_key`, a message that quotes the
+    /// key capped and on one line, and nothing stored or sent to the
+    /// scheduler.
+    fn assert_job_key_refused(
+        label: &str,
+        status: u16,
+        body: &serde_json::Value,
+        store: &DynStore,
+        sched_rx: &mut mpsc::UnboundedReceiver<crate::scheduler::SchedulerCommand>,
+    ) {
+        assert_eq!(status, 400, "{label}: {body}");
+        assert_eq!(body["error"], "invalid_job_key", "{label}: {body}");
+        let message = body["message"].as_str().unwrap_or_default();
+        assert!(!message.is_empty(), "{label}: no message");
+        assert!(!message.contains('\n'), "{label}: {message:?}");
+        assert!(!message.contains('\u{1b}'), "{label}: {message:?}");
+        assert!(message.chars().count() < 300, "{label}: {message:?}");
+        assert!(
+            store.list_job_definitions().unwrap().is_empty(),
+            "{label}: a job was stored"
+        );
+        assert!(
+            store.list_triggers(None).unwrap().is_empty(),
+            "{label}: a trigger was stored"
+        );
+        assert!(
+            sched_rx.try_recv().is_err(),
+            "{label}: the scheduler was told"
+        );
+    }
+
+    /// The key travels into every log line, metric label, alert and work
+    /// assignment, and the runner SDKs refuse an assignment that breaks
+    /// their guard — so register refuses it before anything is written.
+    #[tokio::test]
+    async fn register_refuses_an_invalid_job_key() {
+        for (label, key) in crate::api::invalid_job_keys() {
+            let store = make_store();
+            let (state, mut sched_rx) = make_state_keep_rx(vec![], Arc::clone(&store), false);
+            let (status, body) = post_json(
+                server_router(state),
+                "/v1/jobs/register",
+                serde_json::json!({ "job_key": key, "schedule": "5m" }),
+            )
+            .await;
+            assert_job_key_refused(label, status, &body, &store, &mut sched_rx);
+        }
+    }
+
+    #[tokio::test]
+    async fn create_job_refuses_an_invalid_job_key() {
+        for (label, key) in crate::api::invalid_job_keys() {
+            let store = make_store();
+            let (state, mut sched_rx) = make_state_keep_rx(vec![], Arc::clone(&store), false);
+            let (status, body) = post_json(
+                server_router(state),
+                "/v1/jobs",
+                serde_json::json!({ "job_key": key }),
+            )
+            .await;
+            assert_job_key_refused(label, status, &body, &store, &mut sched_rx);
+        }
+    }
+
+    /// The bound counts Unicode scalar values, as the SDK guards do: 256
+    /// two-byte characters are 512 bytes and still a valid key. A key that
+    /// is not `namespace:name` is accepted too — the API never required it.
+    #[tokio::test]
+    async fn register_accepts_keys_at_the_bound_and_outside_the_dsl_grammar() {
+        for key in ["ä".repeat(256), "plain-name".into(), "a b:c d".into()] {
+            let store = make_store();
+            let (state, _rx) = make_state_keep_rx(vec![], Arc::clone(&store), false);
+            let (status, body) = post_json(
+                server_router(state),
+                "/v1/jobs/register",
+                serde_json::json!({ "job_key": key, "schedule": "5m" }),
+            )
+            .await;
+            assert_eq!(status, 201, "{key:?}: {body}");
+            assert!(store.get_job_definition(&key).unwrap().is_some());
+        }
+    }
+
+    /// A row stored before the check keeps working and can still be read and
+    /// deleted by its key: lookups do not run the write-time check.
+    #[tokio::test]
+    async fn a_legacy_invalid_key_can_still_be_read_and_deleted() {
+        let store = make_store();
+        let legacy = "legacy:a\nb";
+        seed_full_job(&store, legacy);
+        let (state, _rx) = make_state_keep_rx(vec![], Arc::clone(&store), false);
+        let app = server_router(state);
+
+        let (status, body) = send_json(
+            app.clone(),
+            "GET",
+            "/v1/jobs/legacy:a%0Ab",
+            serde_json::Value::Null,
+        )
+        .await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["job_key"], legacy);
+
+        let (status, _) = send_json(
+            app,
+            "DELETE",
+            "/v1/jobs/legacy:a%0Ab",
+            serde_json::Value::Null,
+        )
+        .await;
+        assert_eq!(status, 204);
+        assert!(store.get_job_definition(legacy).unwrap().is_none());
     }
 
     /// Issue #1005: a registered job had no `job_states` row until it first

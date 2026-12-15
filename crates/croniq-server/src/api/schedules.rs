@@ -189,6 +189,10 @@ pub async fn handle_create(
         )
     })?;
 
+    // A schedule is how a key reaches the scheduler, the logs and the runners
+    // (security review 2026-12-15, see `check_job_key`).
+    croniq_scheduler::input::check_job_key(&req.job_key).map_err(bad_input)?;
+
     // Refuse to shadow a DSL trigger — the Croniqfile owns scheduling for this job.
     if let Some(dsl) = state.dsl_jobs.as_ref()
         && dsl.read().await.iter().any(|j| j.key == req.job_key)
@@ -1116,6 +1120,36 @@ mod tests {
             sched_rx.try_recv().is_err(),
             "nothing may reach the scheduler"
         );
+    }
+
+    /// Security review 2026-12-15: a schedule is how a job key reaches the
+    /// scheduler, the logs and the runners, so the key is checked here too.
+    #[tokio::test]
+    async fn create_schedule_refuses_an_invalid_job_key() {
+        for (label, key) in crate::api::invalid_job_keys() {
+            let store = make_store();
+            let (state, mut sched_rx) = make_state_sched(vec![], Arc::clone(&store));
+
+            let (status, body) = post_json(
+                server_router(state),
+                "/v1/schedules",
+                serde_json::json!({ "job_key": key, "cron_expression": "5m" }),
+            )
+            .await;
+            assert_eq!(status, 400, "{label}: {body}");
+            assert_eq!(body["error"], "invalid_job_key", "{label}: {body}");
+            let message = body["message"].as_str().unwrap_or_default();
+            assert!(!message.contains('\n'), "{label}: {message:?}");
+            assert!(!message.contains('\u{1b}'), "{label}: {message:?}");
+            assert!(
+                store.list_triggers(None).unwrap().is_empty(),
+                "{label}: a trigger was stored"
+            );
+            assert!(
+                sched_rx.try_recv().is_err(),
+                "{label}: the scheduler was told"
+            );
+        }
     }
 
     /// A `window` typo parsed as "no window", so the job fired around the clock.

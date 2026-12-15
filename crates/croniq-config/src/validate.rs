@@ -21,6 +21,68 @@ pub struct Diagnostic {
     pub span: SourceSpan,
 }
 
+/// The longest job key, in Unicode scalar values (`char`s, not bytes).
+///
+/// The bound is the runner SDKs': every one of them refuses a work assignment
+/// whose `job_key` is empty, longer than this or carries a control character
+/// (`sdks/dotnet/src/Croniq.Runner.Sdk/Internal/IdentifierGuard.cs` and its
+/// siblings, conformance case 13). A key past it can be scheduled but never
+/// run.
+pub const MAX_JOB_KEY_CHARS: usize = 256;
+
+/// What is wrong with `key` as a job key, or `None` when nothing is.
+///
+/// The rule the API enforces on every write (`croniq_scheduler::input::
+/// check_job_key`), kept here so the Croniqfile validator applies the same
+/// one: non-empty, at most [`MAX_JOB_KEY_CHARS`] scalar values, no control
+/// character (`char::is_control`: C0, DEL and C1, so CR, LF and the ESC that
+/// starts an ANSI sequence), and no leading or trailing whitespace. The last
+/// one goes beyond the SDK guards: such a key runs, but it is
+/// indistinguishable from its trimmed twin in every list and log line.
+///
+/// It does not require the DSL grammar `namespace:name[:variant]`: the API
+/// has always accepted other shapes, and an interior space is fine.
+pub fn job_key_problem(key: &str) -> Option<JobKeyProblem> {
+    if key.is_empty() {
+        Some(JobKeyProblem::Empty)
+    } else if key.chars().nth(MAX_JOB_KEY_CHARS).is_some() {
+        Some(JobKeyProblem::TooLong)
+    } else if key.chars().any(char::is_control) {
+        Some(JobKeyProblem::ControlCharacter)
+    } else if key.starts_with(char::is_whitespace) || key.ends_with(char::is_whitespace) {
+        Some(JobKeyProblem::SurroundingWhitespace)
+    } else {
+        None
+    }
+}
+
+/// The first rule of [`job_key_problem`] a key breaks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JobKeyProblem {
+    Empty,
+    TooLong,
+    ControlCharacter,
+    SurroundingWhitespace,
+}
+
+impl JobKeyProblem {
+    /// The predicate of a sentence whose subject is the key.
+    pub fn describe(self) -> &'static str {
+        match self {
+            Self::Empty => "is empty",
+            Self::TooLong => "is longer than 256 characters",
+            Self::ControlCharacter => "contains a control character",
+            Self::SurroundingWhitespace => "starts or ends with whitespace",
+        }
+    }
+
+    /// Whether the runner SDKs refuse an assignment carrying such a key, so
+    /// that a job named so can never run.
+    pub fn runners_refuse(self) -> bool {
+        self != Self::SurroundingWhitespace
+    }
+}
+
 /// Which checks [`validate_with`] runs. Every field defaults to "on"; a caller
 /// only ever turns a check *off* because it enforces that rule itself.
 #[derive(Debug, Clone, Copy)]
@@ -189,6 +251,35 @@ pub fn validate_with(ast: &Croniqfile, opts: Options) -> Vec<Diagnostic> {
                     diags.push(Diagnostic {
                         severity: Severity::Error,
                         message: format!("duplicate job key '{}'", job.key.raw),
+                        span: job.key.span.into(),
+                    });
+                }
+
+                // A quoted key can hold what the API refuses: an escaped
+                // newline, surrounding blanks, any length. A warning rather
+                // than an error, as the loader treats a single bad job: one
+                // such key must not stop every other job from loading on an
+                // upgrade. Runners refuse the length and control-character
+                // cases on every assignment, so that job fails each run until
+                // it is renamed.
+                if let Some(problem) = job_key_problem(&job.key.raw) {
+                    let head: String = job.key.raw.chars().take(100).collect();
+                    let more = if head.len() < job.key.raw.len() {
+                        "…"
+                    } else {
+                        ""
+                    };
+                    let consequence = if problem.runners_refuse() {
+                        "runners refuse it on every assignment, so the job cannot run"
+                    } else {
+                        "the API would refuse it"
+                    };
+                    diags.push(Diagnostic {
+                        severity: Severity::Warning,
+                        message: format!(
+                            "job key {head:?}{more} {}: {consequence} — rename it",
+                            problem.describe()
+                        ),
                         span: job.key.span.into(),
                     });
                 }
@@ -1870,6 +1961,72 @@ mod tests {
                 .any(|d| d.message == "date 13-45 can never match"),
             "got: {diags:?}"
         );
+    }
+
+    /// A quoted key reaches what the API refuses (security review
+    /// 2026-12-15). Warned about, not refused: one such job must not stop the
+    /// others from loading on an upgrade.
+    #[test]
+    fn quoted_job_key_breaking_the_api_rule_warns() {
+        let long = format!("a:{}", "ä".repeat(255));
+        for (key, says) in [
+            (r#""a:b\nc""#, "contains a control character"),
+            (r#"" a:b""#, "starts or ends with whitespace"),
+            (&format!("\"{long}\""), "is longer than 256 characters"),
+        ] {
+            let diags = validate_src(&format!("job {key} {{ every 5 minutes }}"));
+            assert!(errors(&diags).is_empty(), "{key}: {diags:?}");
+            let warned = warnings(&diags);
+            assert!(
+                warned.iter().any(|d| d.message.contains(says)),
+                "{key}: {diags:?}"
+            );
+            assert!(
+                warned
+                    .iter()
+                    .filter(|d| d.message.starts_with("job key"))
+                    .all(|d| !d.message.contains('\n')),
+                "{key}: {diags:?}"
+            );
+        }
+
+        // An interior space and a key of exactly 256 scalar values are fine.
+        for key in [
+            r#""billing:monthly invoice""#.to_string(),
+            format!("\"a:{}\"", "ä".repeat(254)),
+        ] {
+            let diags = validate_src(&format!("job {key} {{ every 5 minutes }}"));
+            assert!(
+                diags.iter().all(|d| !d.message.contains("job key")),
+                "{key}: {diags:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn job_key_problem_counts_scalar_values_and_names_the_first_rule_broken() {
+        assert_eq!(job_key_problem("billing:invoice"), None);
+        assert_eq!(job_key_problem("plain"), None);
+        assert_eq!(job_key_problem(&"ä".repeat(256)), None);
+        assert_eq!(
+            job_key_problem(&"ä".repeat(257)),
+            Some(JobKeyProblem::TooLong)
+        );
+        assert_eq!(job_key_problem(""), Some(JobKeyProblem::Empty));
+        for c in ['\n', '\r', '\u{1b}', '\0', '\u{7f}', '\u{85}', '\u{9f}'] {
+            assert_eq!(
+                job_key_problem(&format!("a:{c}b")),
+                Some(JobKeyProblem::ControlCharacter),
+                "{c:?}"
+            );
+        }
+        for key in [" a:b", "a:b ", "\u{a0}a:b", "a:b\u{3000}"] {
+            assert_eq!(
+                job_key_problem(key),
+                Some(JobKeyProblem::SurroundingWhitespace),
+                "{key:?}"
+            );
+        }
     }
 
     #[test]

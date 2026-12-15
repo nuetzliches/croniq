@@ -1816,10 +1816,42 @@ pub(crate) async fn deregister_runner(state: &Arc<ServerState>, runner_id: &str)
 /// into at most one follow-up run (issue #759) — see [`is_bare_signal`] and
 /// [`item_is_foldable`] for the two halves of that decision, and the block
 /// marked "trigger fold" below for where it happens.
+///
+/// An invalid `job_key` is refused with `400 invalid_job_key` and a JSON body
+/// before anything is looked up or written (security review 2026-12-15): the
+/// endpoint takes any key, known job or not, and turns it into an execution
+/// row and a work assignment the runners would refuse. The other refusals
+/// keep this handler's empty-body style; see [`enqueue_trigger`].
 async fn handle_trigger(
     State(state): State<Arc<ServerState>>,
     Extension(ctx): Extension<CallerContext>,
     Json(req): Json<TriggerRequest>,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    // Only for a caller allowed to trigger; anyone else gets the `403` from
+    // `enqueue_trigger` without learning the key rule.
+    if ctx.has_scope(Scope::JOBS_TRIGGER)
+        && let Err(e) = croniq_scheduler::input::check_job_key(&req.job_key)
+    {
+        tracing::warn!(
+            job_key = %croniq_scheduler::input::shown(&req.job_key),
+            reason = %e,
+            "trigger rejected: invalid job key"
+        );
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": e.code, "message": e.message })),
+        )
+            .into_response();
+    }
+    enqueue_trigger(state, ctx, req).await.into_response()
+}
+
+/// The body of [`handle_trigger`], for a `job_key` that passed the check.
+async fn enqueue_trigger(
+    state: Arc<ServerState>,
+    ctx: CallerContext,
+    req: TriggerRequest,
 ) -> (StatusCode, HeaderMap, Json<TriggerResponse>) {
     // Follows this handler's established error style: status code + an
     // empty TriggerResponse body (same as the scope-rejection arm below).
@@ -2546,6 +2578,22 @@ pub(crate) mod test_auth {
     }
 }
 
+/// Job keys every write endpoint must refuse with `400 invalid_job_key`
+/// (`croniq_scheduler::input::check_job_key`), labelled for the assertion
+/// message. The long one is built from a two-byte character, so a check that
+/// counted bytes instead of scalar values would already refuse 129 of them;
+/// the unit tests next to the check pin the accepting side of that bound.
+#[cfg(test)]
+pub(crate) fn invalid_job_keys() -> Vec<(&'static str, String)> {
+    vec![
+        ("empty", String::new()),
+        ("257 scalar values", "ä".repeat(257)),
+        ("newline", "api:job\nINFO forged record".into()),
+        ("ANSI escape", "api:\u{1b}[31mjob".into()),
+        ("leading space", " api:job".into()),
+    ]
+}
+
 // ─── Tests ────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
@@ -3157,6 +3205,50 @@ mod tests {
             }
         }
     "#;
+
+    /// Security review 2026-12-15: `POST /v1/trigger` takes any key, known
+    /// job or not, and turns it into an execution row and a work assignment.
+    /// An invalid one is refused before either exists.
+    #[tokio::test]
+    async fn trigger_refuses_an_invalid_job_key() {
+        for (label, key) in crate::api::invalid_job_keys() {
+            let store =
+                crate::store::sqlite_store(croniq_store::sqlite::SqliteStore::in_memory().unwrap());
+            let (mut state, _rx) = make_state();
+            Arc::get_mut(&mut state).unwrap().store = Some(Arc::clone(&store));
+            let resp = server_router(Arc::clone(&state))
+                .oneshot(
+                    Request::builder()
+                        .header("authorization", crate::api::test_auth::admin_bearer())
+                        .method("POST")
+                        .uri("/v1/trigger")
+                        .header("content-type", "application/json")
+                        .body(Body::from(
+                            serde_json::json!({ "job_key": key }).to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let status = resp.status();
+            let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+            let body: serde_json::Value =
+                serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null);
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{label}: {body}");
+            assert_eq!(body["error"], "invalid_job_key", "{label}: {body}");
+            let message = body["message"].as_str().unwrap_or_default();
+            assert!(!message.contains('\n'), "{label}: {message:?}");
+            assert!(!message.contains('\u{1b}'), "{label}: {message:?}");
+            assert_eq!(state.runner.queue.read().await.len(), 0, "{label}");
+            assert!(
+                store
+                    .list_executions(&Default::default())
+                    .unwrap()
+                    .is_empty(),
+                "{label}: an execution row was written"
+            );
+        }
+    }
 
     #[tokio::test]
     async fn trigger_inherits_dsl_runner_exec_metadata() {

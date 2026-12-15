@@ -4,6 +4,40 @@ All notable changes to Croniq are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+**Upgrading from 0.52**, the changes that can need action:
+
+- **An invalid job key is refused with `400 invalid_job_key`** on
+  `POST /v1/jobs`, `POST /v1/jobs/register`, `POST /v1/schedules` and
+  `POST /v1/trigger`, and by the MCP tools `create_job`, `create_schedule`,
+  `enqueue_job` and `job_trigger`. A job key is now 1 to 256 characters, with
+  no control characters and no leading or trailing whitespace. Any other
+  shape the API accepted before still works; `namespace:name` is not
+  required. Jobs, schedules and executions already stored under a key that
+  breaks the rule are not touched: they keep working, can be read, and can be
+  deleted with `DELETE /v1/jobs/{job_key}` (percent-encode the key). Such a key
+  can no longer be created, so rename it by creating the job under a valid key
+  and deleting the old one.
+
+### Security
+
+- **Job keys are checked at every write entry point** (security review
+  2026-12-15). Nothing checked them, so an authenticated caller could create a
+  job whose key was empty, as long as the ~2 MB body limit, or carried CR/LF
+  or ANSI escapes. That key went into every log line naming the job, into
+  metric labels, alerts, the dashboard and each work assignment, where the
+  runner SDKs refuse it, so such a job could never run. The rule is the SDK
+  assignment guard (non-empty, at most 256 Unicode scalar values, no control
+  characters), plus no leading or trailing whitespace; it lives in
+  `croniq_scheduler::input::check_job_key`, shared by the HTTP handlers and the
+  MCP tools. The refusal quotes the key capped and on one line. Lookups by
+  key do not run the check, and `DELETE /v1/jobs/{job_key}` logs the
+  unchecked path key capped. The Croniqfile validator warns about a quoted
+  job key that breaks the same rule (`job "a:b\n" { … }`); a warning rather
+  than an error, so an existing file still loads. `openapi.yaml` documents the
+  constraint as a `JobKey` schema.
+
 ## [0.52.0] - 2026-12-15
 
 The API refuses schedules it cannot run instead of storing them silently,
