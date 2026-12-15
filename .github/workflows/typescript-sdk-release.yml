@@ -5,10 +5,16 @@ name: TypeScript SDK Release
 # cadence without colliding on the global `v*` tag namespace used by the
 # Rust server release.
 #
-# Prerequisites (one-time, set by a repo admin):
-#   * Repo secret `NPM_TOKEN` — an npm "automation" or "granular" token with
-#     publish rights to the `@nuetzliches` scope. Provenance attaches via
-#     OIDC, no extra cert plumbing needed.
+# Publishing uses npm Trusted Publishing: npm trades the job's GitHub OIDC
+# token for a short-lived publish credential, so there is no npm token to
+# rotate, and provenance is attached automatically.
+#
+# Prerequisites (one-time):
+#   * On npmjs.com, package @nuetzliches/croniq-runner > Settings > Trusted
+#     Publisher: GitHub Actions, organization `nuetzliches`, repository
+#     `croniq`, workflow filename `typescript-sdk-release.yml`, no
+#     environment.
+#   * npm CLI >= 11.5.1 (installed below; Node 22 ships npm 10).
 #
 # Tag examples:
 #   ts-sdk-v0.1.0           → publishes with `latest` dist-tag
@@ -30,7 +36,7 @@ concurrency:
 
 permissions:
   contents: read
-  id-token: write  # npm provenance via OIDC
+  id-token: write  # npm Trusted Publishing and provenance via OIDC
 
 env:
   # Opt into Node 24 for JavaScript actions ahead of the 2026-06-02
@@ -128,9 +134,12 @@ jobs:
           npm install --no-audit --no-fund
           npm test
 
-      - name: npm publish (provenance)
+      - name: npm CLI for Trusted Publishing
+        # OIDC publishing needs npm >= 11.5.1; Node 22 bundles npm 10.
+        run: npm install -g npm@^11.5.1
+
+      - name: npm publish (Trusted Publishing, provenance)
         env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
           NPM_CONFIG_PROVENANCE: 'true'
         run: |
           npm publish --access public --tag "${{ steps.version.outputs.dist_tag }}"
