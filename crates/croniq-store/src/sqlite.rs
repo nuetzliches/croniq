@@ -2337,7 +2337,7 @@ impl CalendarDefinitionStore for SqliteStore {
             // The only unique key the upsert does not absorb is the name
             // (migration 037, review 2026-10-24, P-12).
             rusqlite::Error::SqliteFailure(f, _)
-                if f.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_UNIQUE =>
+                if f.extended_code.get() == rusqlite::ffi::SQLITE_CONSTRAINT_UNIQUE =>
             {
                 calendar_name_taken(&cal.name)
             }
