@@ -59,3 +59,62 @@ pub async fn debounced_reload_loop(
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Pins the `notify` contract the reload path relies on: writing the
+    /// Croniqfile in place and replacing it by rename (how editors save)
+    /// both reach the channel. Added with the notify 8 → 9 upgrade, which
+    /// had no coverage before.
+    #[tokio::test]
+    async fn edits_and_replacements_of_the_config_signal_a_reload() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Croniqfile");
+        std::fs::write(&path, "job a { every 5m }\n").unwrap();
+        let mut rx = watch_config(&path).unwrap();
+        // Let the backend register the watch before the first change.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+
+        std::fs::write(&path, "job a { every 10m }\n").unwrap();
+        let got = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .expect("an in-place write signals a reload")
+            .unwrap();
+        assert_eq!(got, path.canonicalize().unwrap());
+
+        while rx.try_recv().is_ok() {}
+        let tmp = dir.path().join("Croniqfile.tmp");
+        std::fs::write(&tmp, "job a { every 15m }\n").unwrap();
+        std::fs::rename(&tmp, &path).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .expect("a save-by-rename signals a reload")
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_debounce_folds_a_burst_into_one_reload() {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let (reload_tx, mut reload_rx) = mpsc::unbounded_channel();
+        tokio::spawn(debounced_reload_loop(
+            rx,
+            Duration::from_millis(100),
+            reload_tx,
+        ));
+        for _ in 0..5 {
+            tx.send(PathBuf::from("Croniqfile")).unwrap();
+        }
+        let first = tokio::time::timeout(Duration::from_secs(2), reload_rx.recv())
+            .await
+            .unwrap();
+        assert_eq!(first, Some(PathBuf::from("Croniqfile")));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(300), reload_rx.recv())
+                .await
+                .is_err(),
+            "the burst produced a second reload"
+        );
+    }
+}
