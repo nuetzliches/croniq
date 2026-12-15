@@ -136,7 +136,10 @@ jobs:
 
       - name: npm CLI for Trusted Publishing
         # OIDC publishing needs npm >= 11.5.1; Node 22 bundles npm 10.
-        run: npm install -g npm@^11.5.1
+        # Pinned to an exact version on purpose: this job can publish, so a
+        # compromised npm release must not reach it through a range. Raise
+        # the version by hand — Dependabot does not see this line.
+        run: npm install -g npm@11.21.3
 
       - name: npm publish (Trusted Publishing, provenance)
         env:
