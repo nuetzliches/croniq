@@ -7,11 +7,20 @@ name: .NET SDK Release
 # the build-time version is derived automatically from the tag — no manual
 # csproj edits needed.
 #
-# Prerequisites (one-time, set by a repo admin):
-#   * Repo secret `NUGET_API_KEY` — a nuget.org API key with push rights
-#     for both packages. Generate at https://www.nuget.org/account/apikeys
-#     with "Push" + "Push new packages and package versions", scoped to the
-#     `Croniq.*` package glob.
+# Publishing uses nuget.org Trusted Publishing: the job trades its GitHub
+# OIDC token for an API key that lives one hour and is bound to this
+# workflow, so there is no long-lived key to rotate (the old NUGET_API_KEY
+# secret expired unnoticed and failed dotnet-sdk-v0.11.0 with a 403).
+#
+# Prerequisites (one-time):
+#   * A Trusted Publishing policy on nuget.org (account > Trusted
+#     Publishing): owner of the Croniq.Runner.Sdk packages, repository
+#     nuetzliches/croniq, workflow file `dotnet-sdk-release.yml`, no
+#     environment, scope "Push new packages and package versions", glob
+#     `Croniq.Runner.Sdk*`.
+#   * Repo variable `NUGET_USER` (Settings > Secrets and variables >
+#     Actions > Variables): the nuget.org profile name of the account that
+#     created the policy. Not a secret.
 #
 # Tag examples:
 #   dotnet-sdk-v0.1.0              → stable release on nuget.org
@@ -46,6 +55,9 @@ jobs:
   publish:
     name: Build, verify, publish
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write   # GitHub OIDC token for nuget.org Trusted Publishing
     outputs:
       version: ${{ steps.version.outputs.version }}
     defaults:
@@ -154,9 +166,17 @@ jobs:
           done
           if [ "$MISSING" = "1" ]; then exit 1; fi
 
+      # Right before the push: the temporary key is valid for one hour, and
+      # each OIDC token buys exactly one key.
+      - name: Log in to nuget.org (Trusted Publishing)
+        id: nuget-login
+        uses: NuGet/login@8d196754b4036150537f80ac539e15c2f1028841 # v1.2.0
+        with:
+          user: ${{ vars.NUGET_USER }}
+
       - name: Push to nuget.org
         env:
-          NUGET_API_KEY: ${{ secrets.NUGET_API_KEY }}
+          NUGET_API_KEY: ${{ steps.nuget-login.outputs.NUGET_API_KEY }}
         run: |
           # --skip-duplicate so a re-run after a partial failure (e.g. the
           # main package pushed, the otel package didn't) doesn't 409 on

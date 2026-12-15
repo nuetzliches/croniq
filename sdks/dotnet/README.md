@@ -230,7 +230,7 @@ MinVer (configured in `Directory.Build.props` with prefix `dotnet-sdk-v`) derive
 
 The workflow restores, builds, runs unit tests on `net10.0`, re-runs the full conformance suite, then `dotnet nuget push` both `.nupkg` + `.snupkg` symbol packages to nuget.org.
 
-Prerequisite: a repo admin must set the `NUGET_API_KEY` secret once (generate at <https://www.nuget.org/account/apikeys>, scoped to the `Croniq.*` package glob with "Push new packages and package versions").
+Publishing uses nuget.org [Trusted Publishing](https://learn.microsoft.com/en-us/nuget/nuget-org/trusted-publishing): the workflow exchanges its GitHub OIDC token for a one-hour API key, so there is no key to rotate. One-time setup: a Trusted Publishing policy on nuget.org (repository `nuetzliches/croniq`, workflow file `dotnet-sdk-release.yml`, glob `Croniq.Runner.Sdk*`) and the repo variable `NUGET_USER` with the nuget.org profile name of the account that created it.
 
 ## Pre-release feed (GitHub Packages)
 
