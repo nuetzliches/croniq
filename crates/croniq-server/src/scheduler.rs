@@ -229,8 +229,9 @@ fn skip_fire(
     }
 }
 
-/// Give a job its `job_states` row the moment the scheduler takes it, not at
-/// its first fire (issue #1005).
+/// Keep a job's `job_states` row in step with the trigger the scheduler
+/// holds: write it the moment the scheduler takes the job (issue #1005), and
+/// again whenever a rebuild moves the pending fire (review 2026-12-15).
 ///
 /// The row used to be written by the first fire alone. A restart reads the
 /// pending fire from that row (`loader::restore_trigger_states`), so a job
@@ -240,39 +241,57 @@ fn skip_fire(
 /// and `job_missed_fire` could not see the job either. Mirrors what the
 /// restore does for healed states (#391).
 ///
-/// Three ways in, one rule: `AddJob` (register and the other API routes),
-/// [`SchedulerLoop::new`] at boot — every trigger, after the restore ran, so
-/// a Croniqfile job added while the server was stopped is covered too — and
-/// [`SchedulerLoop::reload`] for the keys a reload adds.
+/// The same holds for a row that exists but names a fire the schedule no
+/// longer has: a re-registration, `PUT /v1/schedules`, a calendar change or
+/// a Croniqfile reload can move `next_fire_at` (#535 heals a pending fire the
+/// new schedule outlives) while the row kept the old instant until the next
+/// fire. The watchdog then raised `job_missed_fire` for a fire that was never
+/// due, `croniq_job_overdue` went to 1, and a restart past the old instant
+/// restored it and caught up a fire the current schedule never had.
 ///
-/// Only when there is no row yet: an existing one is history (fire count,
-/// last fire) that the fire and restore paths own, and the trigger handed in
-/// here may be a fresh build that knows none of it. A paused trigger (config
-/// fault) gets no row — it has no fire to protect, and a `disabled` row would
-/// outlive the fault, since this write does not repeat once a row exists.
-/// Best-effort like the other state writes here: a failure only logs, and
-/// the first fire writes the row anyway.
-fn persist_first_state(store: &DynStore, trigger: &Trigger, now: DateTime<Utc>) {
+/// Three ways in, one rule: `AddJob` (register, the schedules and calendars
+/// APIs, job sync), [`SchedulerLoop::new`] at boot — every trigger, after the
+/// restore ran, so a Croniqfile job added while the server was stopped is
+/// covered and a restored one matches its row already — and
+/// [`SchedulerLoop::reload`].
+///
+/// A row whose `next_fire_at` matches is left alone: it is history the fire
+/// and restore paths own. A differing one gets the trigger's `next_fire_at`,
+/// and history is never lost: the trigger handed in carries it over from the
+/// trigger it replaced, but a fresh build (a job deleted from the Croniqfile
+/// and added back) knows none of it, so the larger `fire_count` and the later
+/// `last_fired_at` of the two win. A paused trigger (config fault) gets no
+/// row — it has no fire to protect, and a `disabled` row would outlive the
+/// fault. Best-effort like the other state writes here: a failure only logs,
+/// and the next fire writes the row anyway.
+fn sync_job_state(store: &DynStore, trigger: &Trigger, now: DateTime<Utc>) {
     if trigger.state != TriggerState::Armed || trigger.next_fire_at.is_none() {
         return;
     }
-    match store.get_job_state(&trigger.job_key) {
-        Ok(Some(_)) => return,
-        Ok(None) => {}
+    let existing = match store.get_job_state(&trigger.job_key) {
+        Ok(Some(row)) if row.next_fire_at == trigger.next_fire_at => return,
+        Ok(row) => row,
         Err(e) => {
             tracing::warn!(
                 job_key = %trigger.job_key,
                 error = %e,
-                "could not read job state before persisting the first one"
+                "could not read job state before syncing it with the trigger"
             );
             return;
         }
-    }
+    };
+    let (fire_count, last_fired_at) = match &existing {
+        Some(row) => (
+            row.fire_count.max(trigger.fire_count),
+            row.last_fired_at.max(trigger.last_fired_at),
+        ),
+        None => (trigger.fire_count, trigger.last_fired_at),
+    };
     let job_state = JobState {
         job_key: trigger.job_key.clone(),
         next_fire_at: trigger.next_fire_at,
-        last_fired_at: trigger.last_fired_at,
-        fire_count: trigger.fire_count,
+        last_fired_at,
+        fire_count,
         status: JobStatus::Active,
         updated_at: now,
     };
@@ -280,7 +299,7 @@ fn persist_first_state(store: &DynStore, trigger: &Trigger, now: DateTime<Utc>) 
         tracing::warn!(
             job_key = %trigger.job_key,
             error = %e,
-            "failed to persist the first job state of a newly scheduled job"
+            "failed to sync the job state with the trigger"
         );
     }
 }
@@ -362,7 +381,7 @@ impl SchedulerLoop {
         // registered before the row was written at registration — gets it
         // here, from the trigger the restore left behind.
         for trigger in loop_.triggers.values() {
-            persist_first_state(&loop_.store, trigger, now);
+            sync_job_state(&loop_.store, trigger, now);
         }
         loop_
     }
@@ -405,14 +424,21 @@ impl SchedulerLoop {
         }
 
         // A job the reload adds gets its `job_states` row now, not at its
-        // first fire (issue #1005). Only the added keys: the others were
-        // covered when they arrived, and a reload of a large file should not
-        // read every row again.
+        // first fire (issue #1005), and one whose pending fire the new
+        // schedule moved gets its row moved with it (review 2026-12-15).
+        // Only those keys: the row of an unchanged trigger already matches,
+        // and a reload of a large file should not read every row again.
         let mut added = 0;
         for (key, trigger) in &merged {
-            if !self.triggers.contains_key(key) {
-                added += 1;
-                persist_first_state(&self.store, trigger, now);
+            match self.triggers.get(key) {
+                None => {
+                    added += 1;
+                    sync_job_state(&self.store, trigger, now);
+                }
+                Some(old) if old.next_fire_at != trigger.next_fire_at => {
+                    sync_job_state(&self.store, trigger, now);
+                }
+                Some(_) => {}
             }
         }
         let removed = self
@@ -717,7 +743,7 @@ impl SchedulerLoop {
                 } else {
                     tracing::info!(job_key = %key, "scheduler: job added via API");
                 }
-                persist_first_state(&self.store, &trigger, Utc::now());
+                sync_job_state(&self.store, &trigger, Utc::now());
                 self.jobs.insert(key.clone(), *job);
                 self.triggers.insert(key, trigger);
             }
@@ -2581,9 +2607,10 @@ mod tests {
     }
 
     /// A job a reload adds gets its row too; one that already has a row keeps
-    /// it, and a paused trigger gets none.
+    /// its history while `next_fire_at` follows the trigger, and a paused
+    /// trigger gets none.
     #[test]
-    fn reload_persists_the_first_state_of_added_jobs_only_where_none_exists() {
+    fn reload_persists_the_state_of_added_jobs_and_keeps_existing_history() {
         let store = make_store();
         let last = Utc::now() - ChronoDuration::hours(2);
         let pending = Utc::now() + ChronoDuration::minutes(3);
@@ -2629,14 +2656,174 @@ mod tests {
             .expect("added job has a row");
         assert_eq!(row.next_fire_at, fresh_next);
 
+        // The fresh trigger knows no history and is due in an hour; the
+        // scheduler fires it then, so the row must say so — but the history
+        // it held is kept (review 2026-12-15).
         let row = store.get_job_state("etl:history").unwrap().unwrap();
-        assert_eq!(row.fire_count, 5, "an existing row is never overwritten");
+        assert_eq!(row.fire_count, 5, "existing history is never lost");
         assert_eq!(row.last_fired_at, Some(last));
-        assert_eq!(row.next_fire_at, Some(pending));
+        assert_eq!(
+            row.next_fire_at, scheduler.triggers["etl:history"].next_fire_at,
+            "the row names the fire the scheduler will make, not {pending}"
+        );
 
         assert!(
             store.get_job_state("etl:paused").unwrap().is_none(),
             "a paused trigger gets no row"
         );
+    }
+
+    // ── job_states follows a moved schedule (review 2026-12-15, finding 1) ──
+
+    /// An interval trigger built at `built`, first due `interval` later.
+    fn interval_trigger(job_key: &str, seconds: u64, built: DateTime<Utc>) -> Trigger {
+        Trigger::new(
+            job_key.into(),
+            Schedule::Interval { seconds },
+            chrono_tz::UTC,
+            None,
+            None,
+            built,
+        )
+    }
+
+    /// Re-registering a job with a schedule that moves its pending fire
+    /// earlier must move the `job_states` row with it. The row used to keep
+    /// the first registration's `next_fire_at` until the next fire, so the
+    /// watchdog's `job_missed_fire` and `croniq_job_overdue` read the old
+    /// instant.
+    #[tokio::test]
+    async fn re_registering_with_a_moved_schedule_moves_the_job_state_row() {
+        let store = make_store();
+        let mut scheduler =
+            SchedulerLoop::new(HashMap::new(), vec![], Arc::clone(&store), make_runner());
+        let now = Utc::now();
+        scheduler.apply_command(SchedulerCommand::AddJob {
+            job: Box::new(make_job("etl:moved")),
+            trigger: Box::new(interval_trigger("etl:moved", 3600, now)),
+        });
+        scheduler.apply_command(SchedulerCommand::AddJob {
+            job: Box::new(make_job("etl:moved")),
+            trigger: Box::new(interval_trigger("etl:moved", 600, now)),
+        });
+
+        let next = scheduler.triggers["etl:moved"].next_fire_at;
+        assert!(next.unwrap() < now + ChronoDuration::minutes(11));
+        let row = store.get_job_state("etl:moved").unwrap().unwrap();
+        assert_eq!(row.next_fire_at, next, "the row follows the moved fire");
+    }
+
+    /// The same for a reload that changes a surviving job's schedule.
+    #[tokio::test]
+    async fn reload_with_a_changed_schedule_moves_the_job_state_row() {
+        let store = make_store();
+        let now = Utc::now();
+        let triggers: HashMap<String, Trigger> = [(
+            "etl:moved".to_string(),
+            interval_trigger("etl:moved", 3600, now),
+        )]
+        .into_iter()
+        .collect();
+        let mut scheduler = SchedulerLoop::new(
+            triggers,
+            vec![make_job("etl:moved")],
+            Arc::clone(&store),
+            make_runner(),
+        );
+        let reloaded: HashMap<String, Trigger> = [(
+            "etl:moved".to_string(),
+            interval_trigger("etl:moved", 600, now),
+        )]
+        .into_iter()
+        .collect();
+        scheduler.reload(reloaded, vec![make_job("etl:moved")]);
+
+        let next = scheduler.triggers["etl:moved"].next_fire_at;
+        assert!(next.unwrap() < now + ChronoDuration::minutes(11));
+        let row = store.get_job_state("etl:moved").unwrap().unwrap();
+        assert_eq!(row.next_fire_at, next);
+    }
+
+    /// A job that has already fired keeps its history in the row when a
+    /// re-registration moves its schedule: only `next_fire_at` changes.
+    #[tokio::test]
+    async fn rescheduling_a_fired_job_keeps_its_history_in_the_row() {
+        let store = make_store();
+        let mut scheduler =
+            SchedulerLoop::new(HashMap::new(), vec![], Arc::clone(&store), make_runner());
+        let now = Utc::now();
+        let last = now - ChronoDuration::minutes(10);
+        let mut running = interval_trigger("etl:fired", 3600, last);
+        running.fire_count = 3;
+        running.last_fired_at = Some(last);
+        store
+            .upsert_job_state(&JobState {
+                job_key: "etl:fired".into(),
+                next_fire_at: running.next_fire_at,
+                last_fired_at: Some(last),
+                fire_count: 3,
+                status: JobStatus::Active,
+                updated_at: last,
+            })
+            .unwrap();
+        scheduler.triggers.insert("etl:fired".into(), running);
+        scheduler
+            .jobs
+            .insert("etl:fired".into(), make_job("etl:fired"));
+
+        scheduler.apply_command(SchedulerCommand::AddJob {
+            job: Box::new(make_job("etl:fired")),
+            trigger: Box::new(interval_trigger("etl:fired", 600, now)),
+        });
+
+        let next = scheduler.triggers["etl:fired"].next_fire_at;
+        let row = store.get_job_state("etl:fired").unwrap().unwrap();
+        assert_eq!(row.next_fire_at, next);
+        assert_eq!(row.fire_count, 3, "history survives");
+        assert_eq!(row.last_fired_at, Some(last));
+    }
+
+    /// The restart half: with a stale row a restart past the old instant
+    /// adopted it and caught up a fire the current schedule never had. With
+    /// the row in step the restore adopts the current schedule's fire.
+    #[tokio::test]
+    async fn a_restart_after_a_reschedule_does_not_catch_up_the_old_fire() {
+        let store = make_store();
+        let mut scheduler =
+            SchedulerLoop::new(HashMap::new(), vec![], Arc::clone(&store), make_runner());
+        let now = Utc::now();
+        // Registered 20 minutes ago every two hours: due in 100 minutes.
+        let old_fire = now + ChronoDuration::minutes(100);
+        let mut old = interval_trigger("etl:moved", 7200, now - ChronoDuration::minutes(20));
+        assert_eq!(old.next_fire_at, Some(old_fire));
+        old.state = TriggerState::Armed;
+        scheduler.apply_command(SchedulerCommand::AddJob {
+            job: Box::new(make_job("etl:moved")),
+            trigger: Box::new(old),
+        });
+        // Re-registered hourly: due in 60 minutes.
+        scheduler.apply_command(SchedulerCommand::AddJob {
+            job: Box::new(make_job("etl:moved")),
+            trigger: Box::new(interval_trigger("etl:moved", 3600, now)),
+        });
+        let current_fire = scheduler.triggers["etl:moved"].next_fire_at.unwrap();
+        assert!(current_fire < old_fire);
+        drop(scheduler);
+
+        // Restart ten minutes past the old instant.
+        let restart = old_fire + ChronoDuration::minutes(10);
+        let mut triggers: HashMap<String, Trigger> = [(
+            "etl:moved".to_string(),
+            interval_trigger("etl:moved", 3600, restart),
+        )]
+        .into_iter()
+        .collect();
+        crate::loader::restore_trigger_states(&mut triggers, &*store, restart);
+        assert_ne!(
+            triggers["etl:moved"].next_fire_at,
+            Some(old_fire),
+            "the superseded fire must not be restored and caught up"
+        );
+        assert_eq!(triggers["etl:moved"].next_fire_at, Some(current_fire));
     }
 }
