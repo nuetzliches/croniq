@@ -18,6 +18,7 @@ use chrono::Utc;
 use croniq_auth::CallerContext;
 use croniq_auth::context::Scope;
 use croniq_config::compile::ExecutionMode;
+use croniq_scheduler::input::unset_if_empty;
 use croniq_store::models::{DslAdoption, JobDefinition, JobStatus, TriggerDefinition};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -914,9 +915,13 @@ pub async fn handle_register(
     // #426). The loader would fail the resulting trigger closed anyway, but a
     // registration that can never fire should not report success — a runner
     // that registers `Europe/Berln` at boot must find out at boot.
+    //
+    // The job key is logged through `shown` here: nothing has checked it yet,
+    // and the caller's value is capped and kept on one line, like the reason
+    // (security review 2026-12-15, S2).
     if let Err(e) = croniq_scheduler::input::check_timezone(req.timezone.as_deref()) {
         tracing::warn!(
-            job_key = %req.job_key,
+            job_key = %croniq_scheduler::input::shown(&req.job_key),
             reason = %e,
             "job registration rejected: invalid timezone"
         );
@@ -931,7 +936,7 @@ pub async fn handle_register(
     // whoever owns the key.
     if let Err(e) = croniq_scheduler::input::check_schedule(Some(&req.schedule)) {
         tracing::warn!(
-            job_key = %req.job_key,
+            job_key = %croniq_scheduler::input::shown(&req.job_key),
             reason = %e,
             "job registration rejected: invalid schedule"
         );
@@ -1021,11 +1026,14 @@ pub async fn handle_register(
         Some(existing) => {
             let mut t = existing.clone();
             t.cron_expression = Some(req.schedule.clone());
+            // Omitted keeps the stored value; `""` is the API's "unset" and
+            // clears it — stored as `None`, never as `Some("")`, which the
+            // loader cannot parse (review 2026-12-15).
             if req.timezone.is_some() {
-                t.timezone = req.timezone.clone();
+                t.timezone = unset_if_empty(req.timezone.clone());
             }
             if req.calendar.is_some() {
-                t.calendar = req.calendar.clone();
+                t.calendar = unset_if_empty(req.calendar.clone());
             }
             t.updated_at = now;
             t
@@ -1034,8 +1042,8 @@ pub async fn handle_register(
             trigger_id: Uuid::new_v4().to_string(),
             job_key: req.job_key.clone(),
             cron_expression: Some(req.schedule.clone()),
-            timezone: req.timezone.clone(),
-            calendar: req.calendar.clone(),
+            timezone: unset_if_empty(req.timezone.clone()),
+            calendar: unset_if_empty(req.calendar.clone()),
             window: None,
             not_before: None,
             not_after: None,
@@ -2678,6 +2686,89 @@ mod tests {
         );
     }
 
+    /// Review 2026-12-15, finding 5: `"timezone": ""` passed `check_timezone`
+    /// as unset but was stored as `Some("")` — overwriting an existing zone —
+    /// and `timezone::parse("")` then paused the job. `calendar: ""` did the
+    /// same with an unknown-calendar fault. Empty is the API's "unset": a new
+    /// registration stores none, a re-registration clears the field.
+    #[tokio::test]
+    async fn register_with_empty_timezone_and_calendar_stores_none() {
+        let store = make_store();
+        let (state, mut sched_rx) = make_state_keep_rx(vec![], Arc::clone(&store), false);
+        let (status, body) = post_json(
+            server_router(Arc::clone(&state)),
+            "/v1/jobs/register",
+            serde_json::json!({
+                "job_key": "sdk:blank", "schedule": "5m", "timezone": "", "calendar": ""
+            }),
+        )
+        .await;
+        assert_eq!(status, 201);
+        assert_eq!(body["status"], "registered", "{body}");
+        let trigger = &store.list_triggers(Some("sdk:blank")).unwrap()[0];
+        assert_eq!(trigger.timezone, None);
+        assert_eq!(trigger.calendar, None);
+        match sched_rx.try_recv() {
+            Ok(crate::scheduler::SchedulerCommand::AddJob { trigger, .. }) => assert_eq!(
+                trigger.state,
+                croniq_scheduler::trigger::TriggerState::Armed
+            ),
+            other => panic!("expected AddJob, got {other:?}"),
+        }
+
+        // A re-registration with a zone, then with `""`: cleared, not `""`.
+        for (tz, expected) in [("Europe/Berlin", Some("Europe/Berlin")), ("", None)] {
+            let (status, _) = post_json(
+                server_router(Arc::clone(&state)),
+                "/v1/jobs/register",
+                serde_json::json!({ "job_key": "sdk:blank", "schedule": "5m", "timezone": tz }),
+            )
+            .await;
+            assert_eq!(status, 200);
+            let trigger = &store.list_triggers(Some("sdk:blank")).unwrap()[0];
+            assert_eq!(trigger.timezone.as_deref(), expected, "after {tz:?}");
+        }
+    }
+
+    /// Review 2026-12-15, finding 3: an interval past chrono's range passed
+    /// the check, was stored, and panicked when the trigger was built — and
+    /// again on every boot. Refused now, and nothing is stored.
+    #[tokio::test]
+    async fn register_refuses_an_interval_longer_than_ten_years() {
+        let store = make_store();
+        let (state, mut sched_rx) = make_state_keep_rx(vec![], Arc::clone(&store), false);
+        let (status, body) = post_json(
+            server_router(state),
+            "/v1/jobs/register",
+            serde_json::json!({ "job_key": "sdk:huge", "schedule": "9999999999999s" }),
+        )
+        .await;
+        assert_eq!(status, 400);
+        assert_eq!(body["error"], "invalid_schedule");
+        assert!(store.list_triggers(Some("sdk:huge")).unwrap().is_empty());
+        assert!(sched_rx.try_recv().is_err());
+    }
+
+    /// Security review 2026-12-15, S2: the refusal quoted the schedule whole
+    /// into the `400` body and the warning — up to the body limit, newlines
+    /// included. Both carry the capped, escaped form now.
+    #[tokio::test]
+    async fn register_refusal_echoes_a_capped_single_line_schedule() {
+        let store = make_store();
+        let (state, _rx) = make_state_keep_rx(vec![], Arc::clone(&store), false);
+        let schedule = format!("every day\nINFO forged {}", "x".repeat(50_000));
+        let (status, body) = post_json(
+            server_router(state),
+            "/v1/jobs/register",
+            serde_json::json!({ "job_key": "sdk:flood", "schedule": schedule }),
+        )
+        .await;
+        assert_eq!(status, 400);
+        let message = body["message"].as_str().unwrap();
+        assert!(message.len() < 1_000, "{} bytes", message.len());
+        assert!(!message.contains('\n'), "{message:?}");
+    }
+
     /// The timezone refusal carries a body now, like the schedule one.
     #[tokio::test]
     async fn register_with_unknown_timezone_names_the_error() {
@@ -2757,8 +2848,12 @@ mod tests {
         assert_eq!(trigger.evaluate(after), Some(first_fire), "and it is due");
     }
 
-    /// The first-state write never replaces a row the fire path owns: a
-    /// re-registration (every runner boot) keeps the history.
+    /// A re-registration (every runner boot) keeps the row's history and its
+    /// pending fire. After a restart the restore has put the row's pending
+    /// fire into the scheduler's trigger, the carry-over keeps it, so the
+    /// row already matches and is left as it is. (A row naming a fire the
+    /// scheduler will not make is rewritten instead — review 2026-12-15,
+    /// see `scheduler::tests`.)
     #[tokio::test]
     async fn re_registering_keeps_an_existing_state_row() {
         let store = make_store();
@@ -2782,8 +2877,22 @@ mod tests {
         )
         .await;
         assert_eq!(status, 201);
+        // The scheduler as a restart left it: the trigger restored from the
+        // row (`main.rs` restores before the scheduler starts).
+        let now = Utc::now();
+        let restored = croniq_scheduler::trigger::Trigger::new(
+            "sdk:hist".into(),
+            croniq_scheduler::schedule::Schedule::Interval { seconds: 3600 },
+            chrono_tz::UTC,
+            None,
+            None,
+            now,
+        );
+        let mut triggers: HashMap<String, croniq_scheduler::trigger::Trigger> =
+            [("sdk:hist".to_string(), restored)].into_iter().collect();
+        crate::loader::restore_trigger_states(&mut triggers, &*store, now);
         let mut scheduler = crate::scheduler::SchedulerLoop::new(
-            HashMap::new(),
+            triggers,
             vec![],
             Arc::clone(&store),
             AppState::new(),

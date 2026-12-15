@@ -1686,7 +1686,9 @@ impl CroniqMcp {
         let cal = croniq_store::models::CalendarDefinition {
             calendar_id: Uuid::new_v4().to_string(),
             name: p.name,
-            timezone: p.timezone,
+            // `""` passed the check as unset; store it as such (review
+            // 2026-12-15).
+            timezone: input::unset_if_empty(p.timezone),
             rules: p.rules,
             managed_by: "api".into(),
             created_at: now,
@@ -2137,9 +2139,11 @@ impl CroniqMcp {
             trigger_id: Uuid::new_v4().to_string(),
             job_key: p.job_key,
             cron_expression: p.cron_expression,
-            timezone: p.timezone,
-            calendar: p.calendar,
-            window: p.window,
+            // The checks above pass `""` as unset; store it as such (review
+            // 2026-12-15).
+            timezone: input::unset_if_empty(p.timezone),
+            calendar: input::unset_if_empty(p.calendar),
+            window: input::unset_if_empty(p.window),
             not_before: None,
             not_after: None,
             enabled: p.enabled,
@@ -2862,6 +2866,36 @@ mod tests {
         let mut p = schedule_params("etl:nightly", "5m");
         p.calendar = Some("business".into());
         server.create_schedule(Parameters(p)).await.unwrap();
+    }
+
+    /// Review 2026-12-15, finding 5's sibling: the create tools treated an
+    /// empty `timezone`, `calendar` or `window` as unset in their checks and
+    /// stored `""`, which the loader cannot use.
+    #[tokio::test]
+    async fn create_tools_store_empty_optional_fields_as_none() {
+        let (server, _) = make_server_with_croniqfile("");
+        let mut p = schedule_params("etl:blank", "5m");
+        p.timezone = Some(String::new());
+        p.calendar = Some(String::new());
+        p.window = Some(String::new());
+        server.create_schedule(Parameters(p)).await.unwrap();
+        let store = server.store.as_ref().unwrap();
+        let trigger = &store.list_triggers(Some("etl:blank")).unwrap()[0];
+        assert_eq!(trigger.timezone, None);
+        assert_eq!(trigger.calendar, None);
+        assert_eq!(trigger.window, None);
+
+        server
+            .create_calendar(create_calendar_params("blank", Some(""), ""))
+            .await
+            .unwrap();
+        let cal = store
+            .list_calendars()
+            .unwrap()
+            .into_iter()
+            .find(|c| c.name == "blank")
+            .unwrap();
+        assert_eq!(cal.timezone, None);
     }
 
     /// An API row left behind for a job the Croniqfile has since taken over

@@ -3,6 +3,16 @@
 
 use crate::ast::{IntervalUnit, MonthOrdinal, ScheduleKind, Weekday};
 
+/// The longest interval a schedule may have: ten years (of 366 days).
+///
+/// No real cadence comes near it — a job that fires once a decade is a
+/// `once at` — so a longer value is a typo or a unit mix-up. The cap is also
+/// what keeps the arithmetic safe: chrono panics on a `Duration` or a date
+/// outside its range, and an unchecked `9999999999999s` panicked the
+/// scheduler on every boot (review 2026-12-15). Ten years past any `now` is
+/// far inside that range.
+pub const MAX_INTERVAL_SECONDS: u64 = 10 * 366 * 86_400;
+
 /// A compiled schedule that can compute next fire times.
 #[derive(Debug, Clone, serde::Serialize)]
 pub enum CompiledSchedule {

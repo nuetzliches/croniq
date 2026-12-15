@@ -567,6 +567,24 @@ async fn empty_timezone_still_clears_the_field() {
     assert!(body["timezone"].is_null(), "got: {body}");
 }
 
+/// Review 2026-12-15, finding 5's sibling: `POST /v1/calendars` passed an
+/// empty `timezone` as "unset" through the check and stored `""`, which the
+/// loader cannot parse.
+#[tokio::test]
+async fn create_with_an_empty_timezone_stores_none() {
+    let state = build_state_with_policy("", true);
+    let app = server_router(Arc::clone(&state));
+    let (status, body) = send_json(
+        app,
+        "POST",
+        "/v1/calendars",
+        serde_json::json!({"name": "biz", "timezone": "", "rules": "include weekly monday"}),
+    )
+    .await;
+    assert_eq!(status, 201);
+    assert!(body["timezone"].is_null(), "got: {body}");
+}
+
 // ─── Unique names (review 2026-10-24, P-12) ───────────────────────────────────
 
 #[tokio::test]

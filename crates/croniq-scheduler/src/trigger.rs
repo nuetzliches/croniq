@@ -534,8 +534,14 @@ impl Trigger {
     /// the next fire is a full interval away rather than due at once.
     fn advance_anchor(&self, fire_at: DateTime<Utc>, now: DateTime<Utc>) -> DateTime<Utc> {
         match self.schedule {
+            // `try_seconds`: an interval past chrono's range must not panic
+            // here either (review 2026-12-15); every gap is shorter than it.
             Schedule::Interval { seconds }
-                if fire_at <= now && now - fire_at < Duration::seconds(seconds as i64) =>
+                if fire_at <= now
+                    && i64::try_from(seconds)
+                        .ok()
+                        .and_then(Duration::try_seconds)
+                        .is_none_or(|interval| now - fire_at < interval) =>
             {
                 fire_at
             }

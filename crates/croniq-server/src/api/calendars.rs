@@ -21,6 +21,7 @@ use croniq_auth::CallerContext;
 use croniq_auth::context::Scope;
 use croniq_config::compile::CalendarConfig;
 use croniq_config::format::format_calendar_rule_parts;
+use croniq_scheduler::input::unset_if_empty;
 use croniq_store::models::{CalendarDefinition, DslAdoption};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -333,7 +334,9 @@ pub async fn handle_create(
     let cal = CalendarDefinition {
         calendar_id: Uuid::new_v4().to_string(),
         name: req.name,
-        timezone: req.timezone,
+        // `""` passed the check as unset; store it as such (review
+        // 2026-12-15), as the update handler does.
+        timezone: unset_if_empty(req.timezone),
         rules: req.rules,
         managed_by: "api".into(),
         created_at: now,

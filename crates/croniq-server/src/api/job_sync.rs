@@ -23,7 +23,7 @@
 //! |---|---|---|
 //! | a trigger exists and is `enabled` | `trigger_definitions` | `RemoveJob` |
 //! | the job is `is_active` | `job_definitions` | `RemoveJob` |
-//! | the schedule parses | `trigger_from_definition` | `RemoveJob` |
+//! | the schedule parses | `api_trigger_or_fault` | `AddJob`, paused and faulted |
 //!
 //! `is_active` is the one worth naming. Nothing in the scheduler reads it —
 //! `grep is_active crates/croniq-server/src/scheduler.rs` finds only the
@@ -40,7 +40,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::api::ServerState;
-use crate::loader::{ResolvedCalendars, job_config_from_definition, trigger_from_definition};
+use crate::loader::{ResolvedCalendars, api_trigger_or_fault, job_config_from_definition};
 use crate::scheduler::SchedulerCommand;
 use croniq_store::models::TriggerDefinition;
 
@@ -178,11 +178,13 @@ pub async fn sync_job_with(state: &ServerState, job_key: &str, known: Known<'_>)
             &compiled
         }
     };
-    let Some(built) = trigger_from_definition(&trigger_def, resolved, chrono::Utc::now()) else {
-        // An unparseable schedule cannot be scheduled. Leaving the old trigger
-        // in place would keep firing the *previous* expression, which is worse
-        // than not firing: the operator sees their edit accepted and the old
-        // schedule running.
+    // An unparseable stored schedule cannot be scheduled. Leaving the old
+    // trigger in place would keep firing the *previous* expression, which is
+    // worse than not firing: the operator sees their edit accepted and the old
+    // schedule running. It comes back paused with a config fault instead of
+    // being removed without a word, as boot and reload do (review
+    // 2026-12-15). `None` is a trigger without a schedule.
+    let Some(built) = api_trigger_or_fault(&trigger_def, resolved, chrono::Utc::now()) else {
         remove_job(state, job_key);
         return;
     };
@@ -418,6 +420,38 @@ mod tests {
             }
             other => panic!("expected AddJob, got {other:?}"),
         }
+    }
+
+    /// Review 2026-12-15, finding 2's sibling here: editing a job whose
+    /// stored schedule no longer parses (a row written before the API refused
+    /// such values) took it out of the scheduler without a fault, so the job
+    /// vanished from `GET /v1/jobs/states` with no reason. It stays, paused —
+    /// so the old schedule cannot keep firing — and faulted.
+    #[tokio::test]
+    async fn an_unparseable_stored_schedule_is_pushed_paused_and_faulted() {
+        let (state, store, mut rx) = wired();
+        store
+            .create_job_definition(&job("etl:nightly", true))
+            .unwrap();
+        let mut legacy = trigger("etl:nightly", true);
+        legacy.cron_expression = Some("*/5 2 * * *".into());
+        store.create_trigger(&legacy).unwrap();
+
+        sync_job(&state, "etl:nightly").await;
+
+        match rx.try_recv().expect("no command pushed") {
+            SchedulerCommand::AddJob { trigger, .. } => {
+                assert_eq!(
+                    trigger.state,
+                    croniq_scheduler::trigger::TriggerState::Paused
+                );
+                assert_eq!(trigger.next_fire_at, None);
+            }
+            other => panic!("expected AddJob, got {other:?}"),
+        }
+        let faults = state.config_faults.read().unwrap();
+        let fault = faults.get("etl:nightly").expect("a config fault");
+        assert!(fault.contains("stored schedule"), "{fault}");
     }
 
     #[tokio::test]

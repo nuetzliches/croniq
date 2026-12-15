@@ -1053,7 +1053,13 @@ pub fn trigger_from_definition(
     // (issue #426). UTC is still what the paused trigger carries — it has to
     // carry something — but it can no longer fire, so the wrong-zone fires that
     // used to happen here don't.
-    let (tz, timezone_fault) = match def.timezone.as_deref() {
+    // An empty optional field is unset. The API stored `""` as sent before
+    // it normalised these (review 2026-12-15); such a row must not read as a
+    // zone, window or calendar that fails to parse and pause the job.
+    fn unset_if_empty(v: &Option<String>) -> Option<&str> {
+        v.as_deref().filter(|s| !s.trim().is_empty())
+    }
+    let (tz, timezone_fault) = match unset_if_empty(&def.timezone) {
         Some(name) => match croniq_config::timezone::parse(name) {
             Ok(tz) => (tz, None),
             Err(e) => (chrono_tz::UTC, Some(e.to_string())),
@@ -1065,7 +1071,7 @@ pub fn trigger_from_definition(
     // dropping the gate, which let it fire around the clock (review
     // 2026-10-24, D-8). The API validates windows on write; this covers rows
     // written before it did.
-    let (window, window_fault) = match def.window.as_deref() {
+    let (window, window_fault) = match unset_if_empty(&def.window) {
         Some(s) => match croniq_config::job_bounds::parse_job_window(s) {
             Ok(_) => (TimeWindow::parse(s), None),
             Err(e) => (None, Some(e)),
@@ -1076,7 +1082,7 @@ pub fn trigger_from_definition(
     let not_before = def.not_before;
     let not_after = def.not_after;
 
-    let (calendar, calendar_fault) = calendars.resolve(&def.job_key, def.calendar.as_deref());
+    let (calendar, calendar_fault) = calendars.resolve(&def.job_key, unset_if_empty(&def.calendar));
 
     let mut trigger = Trigger::with_bounds(
         def.job_key.clone(),
@@ -1106,6 +1112,62 @@ pub fn trigger_from_definition(
     Some(BuiltTrigger {
         trigger,
         config_fault,
+    })
+}
+
+/// [`trigger_from_definition`] for the boot restore and the reload, which
+/// must not lose a stored job whose schedule no longer parses.
+///
+/// The API refuses such a value on write, so this is a row written before it
+/// did — `*/5 2 * * *` stored by 0.51, an interval past
+/// `MAX_INTERVAL_SECONDS` stored before the cap. Both paths used to leave
+/// the job out: boot with one log line, a reload without a word, and
+/// `GET /v1/jobs/states` and the dashboard showed nothing (review
+/// 2026-12-15, finding 2). The job now stays in the scheduler as a paused
+/// `disabled` trigger whose `config_fault` names the stored value and the way
+/// out, like the other faults `BuiltTrigger` carries, and the reason is
+/// logged on every load.
+///
+/// `None` only when the definition has no schedule at all (a parked trigger),
+/// which both paths leave out as before.
+pub fn api_trigger_or_fault(
+    def: &croniq_store::models::TriggerDefinition,
+    calendars: &ResolvedCalendars,
+    now: DateTime<Utc>,
+) -> Option<BuiltTrigger> {
+    if let Some(built) = trigger_from_definition(def, calendars, now) {
+        return Some(built);
+    }
+    let expr = def.cron_expression.as_deref()?;
+    let refusal = croniq_scheduler::input::check_schedule(Some(expr))
+        .err()
+        .map(|e| e.message)
+        .unwrap_or_else(|| {
+            format!(
+                "schedule {} does not parse",
+                croniq_scheduler::input::shown(expr)
+            )
+        });
+    let reason = format!(
+        "stored {refusal} — the job is paused until it is re-registered with a schedule the API accepts"
+    );
+    tracing::warn!(
+        job_key = %def.job_key,
+        reason = %reason,
+        "API-registered job paused: its stored schedule does not parse"
+    );
+    let mut trigger = Trigger::new(
+        def.job_key.clone(),
+        Schedule::Disabled,
+        chrono_tz::UTC,
+        None,
+        None,
+        now,
+    );
+    trigger.pause();
+    Some(BuiltTrigger {
+        trigger,
+        config_fault: Some(reason),
     })
 }
 
@@ -1139,9 +1201,10 @@ pub fn job_config_from_definition(
         description: job_def.and_then(|j| j.description.clone()),
         schedule,
         schedule_summary: def.cron_expression.clone().unwrap_or_default(),
-        timezone: def.timezone.clone(),
-        calendar: def.calendar.clone(),
-        window: def.window.clone(),
+        // Empty reads as unset, as in `trigger_from_definition`.
+        timezone: croniq_scheduler::input::unset_if_empty(def.timezone.clone()),
+        calendar: croniq_scheduler::input::unset_if_empty(def.calendar.clone()),
+        window: croniq_scheduler::input::unset_if_empty(def.window.clone()),
         not_before: def.not_before.map(|d| d.to_rfc3339()),
         not_after: def.not_after.map(|d| d.to_rfc3339()),
         runner: RunnerConfig::default(),
@@ -2224,6 +2287,54 @@ mod tests {
             created_at: Utc::now(),
             updated_at: Utc::now(),
         }
+    }
+
+    /// Review 2026-12-15, finding 2: the boot restore (`main.rs`) and the
+    /// reload both build stored API triggers through `api_trigger_or_fault`.
+    /// A schedule that no longer parses comes back paused and faulted instead
+    /// of `None` — which boot answered with a log line and reload with
+    /// nothing — and a parked trigger without a schedule stays out.
+    #[test]
+    fn an_unparseable_stored_schedule_comes_back_paused_and_faulted() {
+        let resolved = resolve_calendars(&[], &[], true);
+        for expr in ["*/5 2 * * *", "0 2 * * *", "9999999999999s", "jeden Tag"] {
+            let def = trigger_def("api:legacy", expr, None);
+            assert!(trigger_from_definition(&def, &resolved, Utc::now()).is_none());
+            let built = api_trigger_or_fault(&def, &resolved, Utc::now()).expect(expr);
+            assert_eq!(built.trigger.state, TriggerState::Paused, "{expr}");
+            assert_eq!(built.trigger.next_fire_at, None, "{expr}");
+            assert!(matches!(built.trigger.schedule, Schedule::Disabled));
+            let fault = built.config_fault.expect("faulted");
+            assert!(fault.starts_with("stored schedule"), "{fault}");
+            assert!(fault.contains("re-registered"), "{fault}");
+        }
+
+        // A schedule that parses is built as before.
+        let def = trigger_def("api:fine", "5m", None);
+        let built = api_trigger_or_fault(&def, &resolved, Utc::now()).unwrap();
+        assert_eq!(built.trigger.state, TriggerState::Armed);
+        assert!(built.config_fault.is_none());
+
+        // No schedule at all: parked, left out.
+        let mut parked = trigger_def("api:parked", "5m", None);
+        parked.cron_expression = None;
+        assert!(api_trigger_or_fault(&parked, &resolved, Utc::now()).is_none());
+    }
+
+    /// Review 2026-12-15, finding 5, read side: rows the API stored with an
+    /// empty `timezone`, `calendar` or `window` before it normalised them are
+    /// read as unset, not as a zone, calendar or window that fails to parse
+    /// and pauses the job.
+    #[test]
+    fn empty_optional_fields_of_a_stored_trigger_read_as_unset() {
+        let resolved = resolve_calendars(&[], &[], true);
+        let mut def = trigger_def("api:blank", "5m", Some(""));
+        def.timezone = Some(String::new());
+        def.window = Some(String::new());
+        let built = trigger_from_definition(&def, &resolved, Utc::now()).unwrap();
+        assert_eq!(built.config_fault, None);
+        assert_eq!(built.trigger.state, TriggerState::Armed);
+        assert!(built.trigger.calendar.is_none());
     }
 
     #[test]

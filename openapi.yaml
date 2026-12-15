@@ -1362,7 +1362,9 @@ paths:
         shorthand (`30s`, `5m`, `1h`, `300`) or a Croniqfile schedule line
         (`every day at 02:00`). Despite the field name, standard cron is not
         accepted (`croniq convert` translates it); the one cron-shaped form
-        taken is `*/N * * * *`, with every other field a wildcard. `window` must be
+        taken is `*/N * * * *`, with every other field a wildcard. Intervals
+        count from when the schedule is created, not from the top of the hour
+        as cron does, and may be at most 10 years. `window` must be
         `HH:MM..HH:MM`, `timezone` an IANA name and `calendar` a calendar the
         Croniqfile or the store declares. Anything else is refused with 400
         rather than stored.
@@ -2905,8 +2907,16 @@ paths:
                     and is refused with `400 invalid_schedule`; `croniq
                     convert '0 2 * * *'` translates it. The one cron-shaped
                     form taken is `*/N * * * *` (every N minutes), with every
-                    other field a wildcard.
-                timezone: { type: string }
+                    other field a wildcard. Intervals (shorthand, `*/N` and
+                    `every 15 minutes` alike) count from when the job is
+                    registered, not from the top of the hour as cron does:
+                    `*/15 * * * *` registered at 10:03 fires at 10:18, 10:33,
+                    and so on. For a fixed time use a wall-clock line
+                    (`every day at 02:00`); there is no clock-aligned
+                    sub-daily form. An interval may be at most 10 years.
+                timezone:
+                  type: string
+                  description: IANA zone name. Empty string clears the override.
                 timeout: { type: string }
                 runner_id: { type: string }
                 capabilities: { type: array, items: { type: string } }
@@ -2930,8 +2940,9 @@ paths:
               schema: { $ref: "#/components/schemas/RegisterJobResponse" }
         "400":
           description: >
-            `schedule` does not parse (`invalid_schedule`; for a cron
-            expression the message names its Croniqfile equivalent),
+            `schedule` does not parse or is an interval longer than 10 years
+            (`invalid_schedule`; for a cron expression the message names the
+            closest Croniqfile schedule),
             `timezone` is not an IANA zone (`unknown_timezone`), or `timeout`
             does not parse (`invalid_duration`). Nothing is stored.
           content:

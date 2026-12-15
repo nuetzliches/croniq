@@ -22,7 +22,7 @@ use croniq_scheduler::trigger::Trigger;
 use tokio::sync::{RwLock, mpsc, oneshot};
 
 use crate::loader::{
-    LoadError, LoadedConfig, job_config_from_definition, load_file, trigger_from_definition,
+    LoadError, LoadedConfig, api_trigger_or_fault, job_config_from_definition, load_file,
 };
 use crate::scheduler::{SchedulerCommand, SchedulerLoop};
 use crate::store::DynStore;
@@ -445,7 +445,10 @@ pub async fn build_plan(
             continue;
         }
 
-        if let Some(built) = trigger_from_definition(def, &resolved, now) {
+        // `api_trigger_or_fault`: a stored schedule that no longer parses
+        // stays in the plan paused and faulted instead of dropping out
+        // silently (review 2026-12-15).
+        if let Some(built) = api_trigger_or_fault(def, &resolved, now) {
             let job_config = job_config_from_definition(def, job_def.as_ref());
             merged_jobs.push(job_config);
             merged_triggers.insert(def.job_key.clone(), built.trigger);
@@ -1394,6 +1397,56 @@ mod tests {
                 updated_at: Utc::now(),
             })
             .unwrap();
+    }
+
+    /// Review 2026-12-15, finding 2: a stored API schedule that no longer
+    /// parses — `*/5 2 * * *` stored by 0.51, or an interval past the cap —
+    /// left the job out of every reload without a word. It stays in the plan
+    /// paused, with a config fault `GET /v1/jobs/states` reports.
+    #[tokio::test]
+    async fn reload_faults_an_api_job_whose_stored_schedule_no_longer_parses() {
+        let (cur_tr, cur_dsl) = state_from("job dsl:x { every 1 hours }").await;
+        let store = empty_store();
+        for (key, expr) in [
+            ("api:legacy", "*/5 2 * * *"),
+            ("api:huge", "9999999999999s"),
+        ] {
+            store
+                .create_trigger(&croniq_store::models::TriggerDefinition {
+                    trigger_id: format!("tid-{key}"),
+                    job_key: key.into(),
+                    cron_expression: Some(expr.into()),
+                    timezone: None,
+                    calendar: None,
+                    window: None,
+                    not_before: None,
+                    not_after: None,
+                    enabled: true,
+                    managed_by: "api".into(),
+                    created_at: Utc::now(),
+                    updated_at: Utc::now(),
+                })
+                .unwrap();
+        }
+
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(tmp.path(), "job dsl:x { every 1 hours }").unwrap();
+        let plan = build_plan(tmp.path(), &store, &cur_tr, &cur_dsl)
+            .await
+            .unwrap();
+
+        for key in ["api:legacy", "api:huge"] {
+            let trigger = plan.merged_triggers.get(key).expect("kept in the plan");
+            assert_eq!(
+                trigger.state,
+                croniq_scheduler::trigger::TriggerState::Paused,
+                "{key}"
+            );
+            assert_eq!(trigger.next_fire_at, None, "{key}");
+            let fault = plan.calendar_faults.get(key).expect("a config fault");
+            assert!(fault.contains("stored schedule"), "{key}: {fault}");
+            assert!(plan.merged_jobs.iter().any(|j| j.key == key), "{key}");
+        }
     }
 
     #[tokio::test]

@@ -4,6 +4,8 @@ use chrono::{Datelike, Duration, NaiveDate, NaiveTime, TimeZone};
 use chrono_tz::Tz;
 use croniq_config::ast::{IntervalUnit, MonthOrdinal, ScheduleKind, Weekday as AstWeekday};
 
+pub use croniq_config::schedule::MAX_INTERVAL_SECONDS;
+
 /// A compiled, evaluatable schedule.
 #[derive(Debug, Clone)]
 pub enum Schedule {
@@ -46,6 +48,9 @@ impl Schedule {
     pub fn from_ast(kind: &ScheduleKind) -> Result<Self, ScheduleError> {
         match kind {
             ScheduleKind::Interval { count, unit } => {
+                // `u32` counts times 3600 fit a `u64`, but not chrono's range:
+                // `every 4294967295 hours` compiled and then panicked at its
+                // first fire (review 2026-12-15).
                 let seconds = match unit {
                     IntervalUnit::Seconds => *count as u64,
                     IntervalUnit::Minutes => *count as u64 * 60,
@@ -54,6 +59,11 @@ impl Schedule {
                 if seconds == 0 {
                     return Err(ScheduleError::InvalidInterval(
                         "interval must be > 0".into(),
+                    ));
+                }
+                if seconds > MAX_INTERVAL_SECONDS {
+                    return Err(ScheduleError::InvalidInterval(
+                        "interval must not be longer than 10 years".into(),
                     ));
                 }
                 Ok(Schedule::Interval { seconds })
@@ -113,10 +123,14 @@ impl Schedule {
         match self {
             Schedule::Disabled => None,
 
-            Schedule::Interval { seconds } => {
-                let next = after + Duration::seconds(*seconds as i64);
-                Some(next)
-            }
+            // Checked all the way: `Schedule::Interval` can be built by hand,
+            // past [`MAX_INTERVAL_SECONDS`], and chrono panics out of range.
+            // No next fire is the answer, not a panic that takes the
+            // scheduler down (review 2026-12-15).
+            Schedule::Interval { seconds } => i64::try_from(*seconds)
+                .ok()
+                .and_then(Duration::try_seconds)
+                .and_then(|step| after.checked_add_signed(step)),
 
             Schedule::Daily { time } => {
                 let local = after.with_timezone(tz);
@@ -420,6 +434,35 @@ mod tests {
     }
 
     // ─── Interval ───
+
+    /// Review 2026-12-15, finding 3: an interval past chrono's range panicked
+    /// in `after + Duration::seconds(..)`. A stored row like `9999999999999s`
+    /// crash-looped every boot. No fire is the answer, not a panic.
+    #[test]
+    fn an_interval_out_of_range_has_no_next_fire_instead_of_panicking() {
+        let after = utc(2026, 3, 29, 10, 0);
+        for seconds in [9_999_999_999_999, i64::MAX as u64, u64::MAX] {
+            let sched = Schedule::Interval { seconds };
+            assert_eq!(sched.next_fire_after(after, &tz_utc()), None, "{seconds}");
+        }
+    }
+
+    /// The same class in the Croniqfile: `every 4294967295 hours` compiled
+    /// and then panicked when the trigger computed its first fire.
+    #[test]
+    fn an_interval_longer_than_the_maximum_does_not_compile() {
+        let kind = ScheduleKind::Interval {
+            count: u32::MAX,
+            unit: IntervalUnit::Hours,
+        };
+        assert!(Schedule::from_ast(&kind).is_err());
+        let ten_years_in_hours = (MAX_INTERVAL_SECONDS / 3600) as u32;
+        let kind = ScheduleKind::Interval {
+            count: ten_years_in_hours,
+            unit: IntervalUnit::Hours,
+        };
+        assert!(Schedule::from_ast(&kind).is_ok());
+    }
 
     #[test]
     fn interval_every_5_minutes() {
